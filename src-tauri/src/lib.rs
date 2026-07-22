@@ -1,0 +1,100 @@
+mod db;
+mod imports;
+mod mcp;
+mod scan;
+mod settings;
+mod skills;
+mod tools;
+
+use db::SqliteDbState;
+use tauri::Manager;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            if cfg!(debug_assertions) {
+                app.handle().plugin(
+                    tauri_plugin_log::Builder::default()
+                        .level(log::LevelFilter::Info)
+                        .build(),
+                )?;
+            }
+
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| e.to_string())
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+
+            let db_state = SqliteDbState::new(&app_dir)?;
+            app.manage(db_state);
+            app.manage(scan::ScanControl::default());
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            settings::commands::get_settings,
+            settings::commands::save_settings,
+            scan::cancel_scan,
+            tools::commands::get_tool_list,
+            tools::commands::get_tool_detail,
+            tools::commands::add_custom_tool,
+            tools::commands::update_tool,
+            tools::commands::delete_tool,
+            tools::commands::get_tool_groups,
+            tools::commands::add_tool_group,
+            tools::commands::delete_tool_group,
+            tools::commands::get_tool_preferences,
+            tools::commands::save_tool_preferences,
+            tools::commands::install_tool,
+            tools::commands::uninstall_tool,
+            tools::commands::launch_tool,
+            tools::commands::detect_tools,
+            tools::commands::mark_as_installed,
+            tools::commands::preview_tool_import,
+            tools::commands::import_tool_preset,
+            tools::commands::adopt_discovered_tools,
+            tools::commands::export_tool_preset,
+            tools::commands::get_preset_tools,
+            tools::commands::scan_agents,
+            tools::commands::scan_agent_presets,
+            tools::commands::list_executables,
+            tools::commands::check_path_exists,
+            tools::commands::find_icons_in_dir,
+            tools::commands::read_file_as_data_url,
+            tools::commands::extract_exe_icon_as_data_url,
+            tools::commands::delete_all_tools,
+            skills::commands::get_skill_list,
+            skills::commands::get_skill_detail,
+            skills::commands::read_skill_file,
+            skills::commands::write_skill_file,
+            skills::commands::add_skill,
+            skills::commands::update_skill,
+            skills::commands::delete_skill,
+            skills::commands::sync_skill,
+            skills::commands::preview_skill_import,
+            skills::commands::import_skills,
+            skills::commands::export_skills,
+            skills::commands::scan_skill_inventory,
+            skills::commands::adopt_scanned_skills,
+            skills::commands::get_skill_scan_roots,
+            skills::commands::save_skill_scan_roots,
+            mcp::commands::get_mcp_list,
+            mcp::commands::get_mcp_detail,
+            mcp::commands::add_mcp,
+            mcp::commands::update_mcp,
+            mcp::commands::delete_mcp,
+            mcp::commands::test_mcp_connection,
+            mcp::commands::preview_mcp_import,
+            mcp::commands::import_mcps,
+            mcp::commands::export_mcps,
+            mcp::commands::scan_mcp_inventory,
+            mcp::commands::adopt_scanned_mcps,
+            mcp::commands::get_mcp_scan_roots,
+            mcp::commands::save_mcp_scan_roots,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

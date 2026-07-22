@@ -1,0 +1,63 @@
+import { invoke } from '@tauri-apps/api/core'
+import type { Skill, CreateSkillPayload, UpdateSkillPayload, SkillScanResult } from '../types'
+import type { JsonImportPreviewResult } from '@/features/discovery/types'
+
+export async function getSkillList(): Promise<Skill[]> {
+  return invoke<Skill[]>('get_skill_list')
+}
+
+export async function getSkillDetail(id: string): Promise<Skill> {
+  return invoke<Skill>('get_skill_detail', { id })
+}
+
+export async function readSkillFile(id: string): Promise<string> {
+  return invoke<string>('read_skill_file', { id })
+}
+
+export async function writeSkillFile(id: string, content: string): Promise<Skill> {
+  return invoke<Skill>('write_skill_file', { id, content })
+}
+
+export async function addSkill(payload: CreateSkillPayload): Promise<Skill> {
+  return invoke<Skill>('add_skill', { payload })
+}
+
+export async function updateSkill(id: string, payload: UpdateSkillPayload): Promise<Skill> {
+  return invoke<Skill>('update_skill', { id, payload })
+}
+
+export async function deleteSkill(id: string): Promise<boolean> {
+  return invoke<boolean>('delete_skill', { id })
+}
+
+export async function syncSkill(id: string, allowUnmanagedTarget = false): Promise<Skill> {
+  return invoke<Skill>('sync_skill', { id, allowUnmanagedTarget })
+}
+
+export async function previewSkillImport(json: string): Promise<JsonImportPreviewResult> {
+  return invoke<JsonImportPreviewResult>('preview_skill_import', { json })
+}
+
+export async function importSkills(json: string, selectedIndices?: number[]): Promise<Skill[]> {
+  return invoke<Skill[]>('import_skills', { json, selectedIndices })
+}
+
+export async function exportSkills(ids: string[]): Promise<string> {
+  return invoke<string>('export_skills', { ids })
+}
+
+export async function scanSkillInventory(scanId: string): Promise<SkillScanResult> {
+  return invoke<SkillScanResult>('scan_skill_inventory', { scanId })
+}
+
+export async function adoptScannedSkills(paths: string[]): Promise<Skill[]> {
+  return invoke<Skill[]>('adopt_scanned_skills', { paths })
+}
+
+export async function getSkillScanRoots(): Promise<string[]> {
+  return invoke<string[]>('get_skill_scan_roots')
+}
+
+export async function saveSkillScanRoots(roots: string[]): Promise<string[]> {
+  return invoke<string[]>('save_skill_scan_roots', { roots })
+}

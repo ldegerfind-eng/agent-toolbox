@@ -1,0 +1,84 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-bg-base: #111318;
+  --color-bg-card: #191c23;
+  --color-bg-hover: #232733;
+  --color-bg-glass: rgba(255, 255, 255, 0.06);
+  --color-text-primary: #f4f7fb;
+  --color-text-secondary: #b9c0cc;
+  --color-text-muted: #7d8797;
+  --color-border: #2d3442;
+  --color-border-card: #252b38;
+
+  --color-status-success: #2dd4bf;
+  --color-status-warning: #fbbf24;
+  --color-status-error: #fb7185;
+
+  --color-brand-primary: #38bdf8;
+  --color-brand-hover: #0ea5e9;
+  --color-brand-glow: rgba(56, 189, 248, 0.18);
+  --color-primary: #38bdf8;
+  --color-primary-foreground: #06131f;
+  --color-secondary: #243040;
+  --color-secondary-foreground: #edf5ff;
+  --color-background: #111318;
+  --color-accent: #243040;
+  --color-accent-foreground: #f4f7fb;
+  --color-card: #191c23;
+  --color-card-foreground: #f4f7fb;
+  --color-popover: #191c23;
+  --color-popover-foreground: #f4f7fb;
+  --color-muted-foreground: #7d8797;
+  --color-destructive: #fb7185;
+  --color-ring: #38bdf8;
+  --color-input: #2d3442;
+
+  --radius-card: 0.75rem;
+  --radius-sm: 0.5rem;
+  --radius-xs: 0.375rem;
+}
+
+.light {
+  --color-bg-base: #f5f7fb;
+  --color-bg-card: #ffffff;
+  --color-bg-hover: #eaf0f8;
+  --color-text-primary: #172033;
+  --color-text-secondary: #4d5a70;
+  --color-text-muted: #78859a;
+  --color-border: #d9e1ed;
+  --color-border-card: #e6ecf4;
+  --color-brand-primary: #0ea5e9;
+  --color-brand-hover: #0284c7;
+  --color-brand-glow: rgba(14, 165, 233, 0.16);
+  --color-primary: #0ea5e9;
+  --color-primary-foreground: #ffffff;
+  --color-secondary: #eaf0f8;
+  --color-secondary-foreground: #172033;
+  --color-background: #ffffff;
+  --color-accent: #eaf0f8;
+  --color-accent-foreground: #172033;
+  --color-card: #ffffff;
+  --color-card-foreground: #172033;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #172033;
+  --color-muted-foreground: #78859a;
+  --color-destructive: #e11d48;
+  --color-ring: #0ea5e9;
+  --color-input: #d9e1ed;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-bg-base);
+  color: var(--color-text-primary);
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#root { min-height: 100vh; }
+
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--color-border); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--color-text-muted); }

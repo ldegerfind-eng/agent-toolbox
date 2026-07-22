@@ -1,0 +1,37 @@
+[package]
+name = "agent-toolbox"
+version = "0.1.0"
+description = "Agent Toolbox - AI Agent Software Manager"
+authors = ["Agent Toolbox contributors"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.88"
+
+[lib]
+name = "app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+log = "0.4"
+tauri = { version = "2", features = [] }
+tauri-plugin-log = "2"
+tauri-plugin-dialog = "2"
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.39", features = ["bundled", "vtab"] }
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+url = "2"
+tokio = { version = "1", features = ["rt", "process", "io-util", "time"] }
+zip = "2"
+flate2 = "1"
+tar = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

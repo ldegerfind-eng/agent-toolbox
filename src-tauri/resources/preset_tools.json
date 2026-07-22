@@ -1,0 +1,170 @@
+[
+  {
+    "name": "Cursor",
+    "description": "AI-first code editor with built-in AI capabilities",
+    "category": "editor",
+    "icon_value": "https://www.google.com/s2/favicons?domain=cursor.com&sz=64",
+    "homepage": "https://cursor.com",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "Cursor.Cursor" } },
+      { "id": "m2", "platform": "darwin", "type": "brew", "config": { "package": "cursor", "cask": true } },
+      { "id": "m3", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\Cursor\\Cursor.exe",
+      "/Applications/Cursor.app"
+    ],
+    "executable": "Cursor.exe",
+    "tags": ["AI", "editor", "popular"]
+  },
+  {
+    "name": "Trae",
+    "description": "ByteDance's AI-powered IDE, adaptive and fast",
+    "category": "editor",
+    "icon_value": "https://www.google.com/s2/favicons?domain=trae.ai&sz=64",
+    "homepage": "https://trae.ai",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "ByteDance.Trae" } },
+      { "id": "m2", "platform": "darwin", "type": "brew", "config": { "package": "trae", "cask": true } },
+      { "id": "m3", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\Trae\\Trae.exe",
+      "/Applications/Trae.app"
+    ],
+    "executable": "Trae.exe",
+    "tags": ["AI", "editor"]
+  },
+  {
+    "name": "VS Code",
+    "description": "Free, open-source code editor with AI extensions",
+    "category": "editor",
+    "icon_value": "https://www.google.com/s2/favicons?domain=code.visualstudio.com&sz=64",
+    "homepage": "https://code.visualstudio.com",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "Microsoft.VisualStudioCode" } },
+      { "id": "m2", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+      "C:\\Program Files\\Microsoft VS Code\\Code.exe",
+      "/Applications/Visual Studio Code.app"
+    ],
+    "executable": "Code.exe",
+    "tags": ["editor", "popular"]
+  },
+  {
+    "name": "Claude Desktop",
+    "description": "Anthropic Claude AI desktop application",
+    "category": "assistant",
+    "icon_value": "https://www.google.com/s2/favicons?domain=claude.ai&sz=64",
+    "homepage": "https://claude.ai/download",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "Anthropic.Claude" } },
+      { "id": "m2", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\Claude\\Claude.exe",
+      "/Applications/Claude.app"
+    ],
+    "executable": "Claude.exe",
+    "tags": ["AI", "assistant", "popular"]
+  },
+  {
+    "name": "ChatGPT Desktop",
+    "description": "OpenAI ChatGPT desktop application",
+    "category": "assistant",
+    "icon_value": "https://www.google.com/s2/favicons?domain=chatgpt.com&sz=64",
+    "homepage": "https://openai.com/chatgpt",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "OpenAI.ChatGPT" } },
+      { "id": "m2", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\ChatGPT\\ChatGPT.exe",
+      "/Applications/ChatGPT.app"
+    ],
+    "executable": "ChatGPT.exe",
+    "tags": ["AI", "assistant", "popular"]
+  },
+  {
+    "name": "Devin",
+    "description": "Autonomous AI software engineer for planning, coding, testing, and shipping software",
+    "category": "assistant",
+    "icon_value": "https://www.google.com/s2/favicons?domain=devin.ai&sz=64",
+    "homepage": "https://app.devin.ai",
+    "install_methods": [
+      { "id": "m1", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [],
+    "executable": "",
+    "tags": ["AI", "agent", "coding", "desktop"],
+    "notes": "Agent Toolbox automatically searches local fixed disks for Devin.exe during preset import. If no executable is found, install Devin from app.devin.ai in Chrome or Edge and mark it as installed manually."
+  },
+  {
+    "name": "Ollama",
+    "description": "Run large language models locally",
+    "category": "manager",
+    "icon_value": "https://www.google.com/s2/favicons?domain=ollama.com&sz=64",
+    "homepage": "https://ollama.com",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "Ollama.Ollama" } },
+      { "id": "m2", "platform": "darwin", "type": "brew", "config": { "package": "ollama", "cask": true } },
+      { "id": "m3", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\Ollama\\ollama.exe",
+      "%USERPROFILE%\\AppData\\Local\\Programs\\Ollama",
+      "/usr/local/bin/ollama"
+    ],
+    "executable": "ollama.exe",
+    "tags": ["AI", "local", "popular"]
+  },
+  {
+    "name": "LM Studio",
+    "description": "Discover, download, and run local LLMs",
+    "category": "manager",
+    "icon_value": "https://www.google.com/s2/favicons?domain=lmstudio.ai&sz=64",
+    "homepage": "https://lmstudio.ai",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "ElementLabs.LMStudio" } },
+      { "id": "m2", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\LM Studio\\LM Studio.exe",
+      "/Applications/LM Studio.app"
+    ],
+    "executable": "LM Studio.exe",
+    "tags": ["AI", "local", "popular"]
+  },
+  {
+    "name": "GitHub Copilot",
+    "description": "AI pair programmer by GitHub",
+    "category": "other",
+    "icon_value": "https://www.google.com/s2/favicons?domain=github.com&sz=64",
+    "homepage": "https://github.com/features/copilot",
+    "install_methods": [
+      { "id": "m1", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [],
+    "executable": "",
+    "tags": ["AI", "coding"]
+  },
+  {
+    "name": "Warp",
+    "description": "Modern terminal with AI built-in",
+    "category": "terminal",
+    "icon_value": "https://www.google.com/s2/favicons?domain=warp.dev&sz=64",
+    "homepage": "https://warp.dev",
+    "install_methods": [
+      { "id": "m1", "platform": "win32", "type": "winget", "config": { "package": "Warp.Warp" } },
+      { "id": "m2", "platform": "any", "type": "manual", "config": {} }
+    ],
+    "detect_paths": [
+      "%LOCALAPPDATA%\\Programs\\Warp\\Warp.exe",
+      "/Applications/Warp.app"
+    ],
+    "executable": "Warp.exe",
+    "tags": ["terminal", "AI"]
+  }
+]
