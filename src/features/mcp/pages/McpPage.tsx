@@ -27,7 +27,7 @@ export default function McpPage() {
     ? {
         manage: '管理扫描目录',
         title: 'MCP 扫描目录',
-        description: '扫描会递归查找文件名包含 mcp 的 JSON 配置（以及 Claude Desktop 配置），并提取其中的 mcpServers。每个目录都是独立来源，可按需添加或移除。',
+        description: '扫描会递归查找 MCP JSON 配置、Claude Desktop 配置和 Codex config.toml，并提取 mcpServers 或 mcp_servers。每个目录或配置文件都是独立来源，可按需添加或移除。',
         placeholder: 'C:\\Users\\you\\.cursor',
         remove: '移除目录',
         add: '添加目录',
@@ -36,7 +36,7 @@ export default function McpPage() {
     : {
         manage: 'Manage scan directories',
         title: 'MCP scan directories',
-        description: 'Scanning recursively finds MCP-named JSON files (plus the Claude Desktop config) and extracts their mcpServers entries. Add or remove sources as needed.',
+        description: 'Scanning recursively finds MCP JSON files, the Claude Desktop config, and Codex config.toml files, then extracts mcpServers or mcp_servers entries. Add or remove sources as needed.',
         placeholder: 'C:\\Users\\you\\.cursor',
         remove: 'Remove directory',
         add: 'Add directory',
