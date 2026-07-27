@@ -33,6 +33,10 @@ src-tauri/gen/schemas/
 .aider*
 .claude/
 .agents/
+.specify/
+handoffs/
+AGENTS.md
+docs/项目记忆使用指南.md
 .vite-browser*
 
 # Internal planning document (outdated and not part of the public release)

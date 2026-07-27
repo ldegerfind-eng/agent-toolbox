@@ -1,3 +1,4 @@
+use crate::scan::{is_directory_link, local_fixed_drive_roots};
 use crate::tools::types::{InstallMethod, Tool};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -744,22 +745,6 @@ fn scan_executables_in_root_controlled(
     (false, false)
 }
 
-#[cfg(windows)]
-fn is_directory_link(path: &Path, is_symlink: bool) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    is_symlink
-        || std::fs::symlink_metadata(path)
-            .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-            .unwrap_or(true)
-}
-
-#[cfg(not(windows))]
-fn is_directory_link(_path: &Path, is_symlink: bool) -> bool {
-    is_symlink
-}
-
 fn should_skip_full_disk_directory(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -823,37 +808,6 @@ fn is_primary_executable_candidate(path: &Path) -> bool {
         )
     });
     parent_matches && !is_nested_component
-}
-
-#[cfg(windows)]
-fn local_fixed_drive_roots() -> Vec<PathBuf> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-
-    const DRIVE_FIXED: u32 = 3;
-    let drive_mask = unsafe { GetLogicalDrives() };
-    let mut roots = (0..26)
-        .filter(|index| drive_mask & (1 << index) != 0)
-        .filter_map(|index| {
-            let letter = (b'A' + index as u8) as char;
-            let root = format!("{letter}:\\");
-            let mut wide_root = root.encode_utf16().collect::<Vec<_>>();
-            wide_root.push(0);
-            (unsafe { GetDriveTypeW(wide_root.as_ptr()) } == DRIVE_FIXED)
-                .then(|| PathBuf::from(root))
-        })
-        .collect::<Vec<_>>();
-    let system_root = std::env::var("SystemDrive")
-        .ok()
-        .map(|drive| format!("{}\\", drive.trim_end_matches(['\\', '/'])));
-    if let Some(system_root) = system_root {
-        roots.sort_by_key(|root| root.to_string_lossy().eq_ignore_ascii_case(&system_root));
-    }
-    roots
-}
-
-#[cfg(not(windows))]
-fn local_fixed_drive_roots() -> Vec<PathBuf> {
-    vec![PathBuf::from("/")]
 }
 
 struct ToolDefinition {

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
@@ -13,9 +13,13 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { X } from 'lucide-react'
+import { FolderSearch, X } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import type { Skill, CreateSkillPayload } from '../types'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { toast } from 'sonner'
+import type { Skill, CreateSkillPayload, SkillPathInspection } from '../types'
+import { inspectSkillPath } from '../services/skillsApi'
 
 const schema = z.object({
   name: z.string().min(1, 'Name is required'),
@@ -42,6 +46,8 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
   const [tags, setTags] = useState<string[]>(editingSkill?.tags || [])
   const [tagInput, setTagInput] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [inspectedSkill, setInspectedSkill] = useState<SkillPathInspection | null>(null)
 
   const form = useForm<FormData>({
     resolver: zodResolver(schema),
@@ -63,10 +69,10 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
       await onSubmit({
         ...data,
         tags,
-        source_root: editingSkill?.source_root,
-        source_relative_path: editingSkill?.source_relative_path,
-        source_health: editingSkill?.source_health,
-        last_scanned_at: editingSkill?.last_scanned_at,
+        source_root: inspectedSkill?.source_root ?? editingSkill?.source_root,
+        source_relative_path: inspectedSkill?.source_relative_path ?? editingSkill?.source_relative_path,
+        source_health: inspectedSkill?.source_health ?? editingSkill?.source_health,
+        last_scanned_at: inspectedSkill?.last_scanned_at ?? editingSkill?.last_scanned_at,
       })
       onClose()
     } finally {
@@ -78,6 +84,73 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
     const value = tagInput.trim()
     if (value && !tags.includes(value)) setTags([...tags, value])
     setTagInput('')
+  }
+
+  const applySkillPath = useCallback(async (path: string) => {
+    const inspection = await inspectSkillPath(path)
+    form.setValue('name', inspection.name, { shouldValidate: true })
+    form.setValue('description', inspection.description ?? '')
+    form.setValue('source_type', 'local')
+    form.setValue('source_url', '')
+    form.setValue('source_branch', 'main')
+    form.setValue('central_path', inspection.central_path)
+    form.setValue('target_path', inspection.target_path)
+    setTags(inspection.tags)
+    setInspectedSkill(inspection)
+    toast.success(`已识别 "${inspection.name}"`)
+  }, [form])
+
+  useEffect(() => {
+    if (!open) return
+    form.reset({
+      name: editingSkill?.name || '',
+      description: editingSkill?.description || '',
+      source_type: editingSkill?.source_type || 'local',
+      source_url: editingSkill?.source_url || '',
+      source_branch: editingSkill?.source_branch || 'main',
+      central_path: editingSkill?.central_path || '',
+      target_path: editingSkill?.target_path || '',
+      notes: editingSkill?.notes || '',
+    })
+    setTags(editingSkill?.tags || [])
+    setTagInput('')
+    setDragging(false)
+    setInspectedSkill(null)
+  }, [editingSkill, form, open])
+
+  useEffect(() => {
+    if (!open || editingSkill) return
+    let unlisten: Promise<() => void> | null = null
+    try {
+      unlisten = getCurrentWebviewWindow().onDragDropEvent(async (event) => {
+        if (event.payload.type === 'over') {
+          setDragging(true)
+        } else if (event.payload.type === 'drop') {
+          setDragging(false)
+          const [path] = event.payload.paths
+          if (!path) return
+          try {
+            await applySkillPath(path)
+          } catch (error) {
+            toast.error(String(error))
+          }
+        } else {
+          setDragging(false)
+        }
+      })
+    } catch {
+      // Tauri drag events are not available in browser tests.
+    }
+    return () => { unlisten?.then((fn) => fn()).catch(() => {}) }
+  }, [applySkillPath, editingSkill, open])
+
+  const browseSkillPath = async () => {
+    try {
+      const selected = await openDialog({ directory: true, multiple: false })
+      if (selected && typeof selected === 'string') await applySkillPath(selected)
+    } catch (error) {
+      toast.error(String(error))
+    }
   }
 
   const sourceType = form.watch('source_type')
@@ -127,8 +200,26 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
           )}
 
           <div>
-            <Label>源路径</Label>
-            <Input value={sourcePath} readOnly />
+            <div className="flex items-center justify-between">
+              <Label>源路径</Label>
+              {!editingSkill && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  title="选择 Skill 文件夹自动识别"
+                  aria-label="选择 Skill 文件夹自动识别"
+                  onClick={() => void browseSkillPath()}
+                >
+                  <FolderSearch className="h-4 w-4" />
+                </Button>
+              )}
+            </div>
+            <Input
+              value={sourcePath}
+              readOnly
+              className={dragging ? 'border-brand-primary bg-brand-primary/5 ring-2 ring-brand-primary/30' : undefined}
+            />
           </div>
           <div>
             <Label>目标路径</Label>

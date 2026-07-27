@@ -37,6 +37,24 @@ export interface SkillScanResult {
   warnings: string[]
 }
 
+export interface SkillPathInspection {
+  name: string
+  description?: string
+  tags: string[]
+  central_path: string
+  target_path: string
+  source_root: string
+  source_relative_path: string
+  source_health: string
+  last_scanned_at: string
+}
+
+export interface SkillPackageEntry {
+  path: string
+  is_dir: boolean
+  editable: boolean
+}
+
 export interface CreateSkillPayload {
   name: string
   description?: string

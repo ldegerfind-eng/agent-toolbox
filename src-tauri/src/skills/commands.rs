@@ -3,12 +3,14 @@ use crate::db::helpers;
 use crate::db::schema::DbTable;
 use crate::db::SqliteDbState;
 use crate::imports::{selected_indexes, ImportPreviewItem, ImportPreviewResult};
+use crate::scan::{is_directory_link, local_fixed_drive_roots};
 use crate::skills::types::{CreateSkillPayload, Skill, UpdateSkillPayload};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 const MANAGED_TARGET_MARKER: &str = ".agent-toolbox-managed";
+const MAX_SKILL_SCAN_DIRECTORIES: usize = 100_000;
 
 fn run_git(args: &[&str], current_dir: Option<&Path>) -> Result<String, String> {
     let mut command = std::process::Command::new("git");
@@ -260,6 +262,151 @@ pub async fn write_skill_file(
     store::save_synced_skill(&state, &skill)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillPackageEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub editable: bool,
+}
+
+fn skill_package_root(state: &SqliteDbState, id: &str) -> Result<PathBuf, String> {
+    let skill = store::load_skill(state, id)?.ok_or_else(|| "Skill not found".to_string())?;
+    let root = std::fs::canonicalize(&skill.central_path)
+        .map_err(|error| format!("Cannot access Skill directory: {error}"))?;
+    if !root.is_dir() {
+        return Err("Skill path is not a directory".into());
+    }
+    Ok(root)
+}
+
+fn package_file_path(root: &Path, relative_path: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(relative_path);
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Skill package file path is invalid".into());
+    }
+    let path = std::fs::canonicalize(root.join(relative_path))
+        .map_err(|error| format!("Cannot access Skill package file: {error}"))?;
+    if !is_strict_descendant(&path, root) {
+        return Err("Skill package file path escapes the Skill directory".into());
+    }
+    Ok(path)
+}
+
+fn is_editable_text_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()).map(|extension| extension.to_ascii_lowercase()),
+        Some(extension) if matches!(extension.as_str(), "md" | "mdx" | "txt" | "json" | "yaml" | "yml" | "toml" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "py" | "rs" | "sh" | "ps1" | "css" | "html" | "xml" | "csv" | "ini" | "conf")
+    )
+}
+
+fn collect_skill_package_entries(
+    root: &Path,
+    current: &Path,
+    entries: &mut Vec<SkillPackageEntry>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 16 || entries.len() >= 5_000 {
+        return Ok(());
+    }
+    let mut children = std::fs::read_dir(current)
+        .map_err(|error| format!("Cannot read Skill package: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    children.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+    for child in children {
+        if entries.len() >= 5_000 {
+            break;
+        }
+        let file_type = child.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = child.path();
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|error| error.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if file_type.is_dir() {
+            entries.push(SkillPackageEntry {
+                path: relative,
+                is_dir: true,
+                editable: false,
+            });
+            collect_skill_package_entries(root, &path, entries, depth + 1)?;
+        } else if file_type.is_file() {
+            entries.push(SkillPackageEntry {
+                path: relative,
+                is_dir: false,
+                editable: is_editable_text_file(&path),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn list_skill_package_files(
+    state: tauri::State<'_, SqliteDbState>,
+    id: String,
+) -> Result<Vec<SkillPackageEntry>, String> {
+    let root = skill_package_root(&state, &id)?;
+    let mut entries = Vec::new();
+    collect_skill_package_entries(&root, &root, &mut entries, 0)?;
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn read_skill_package_file(
+    state: tauri::State<'_, SqliteDbState>,
+    id: String,
+    path: String,
+) -> Result<String, String> {
+    let root = skill_package_root(&state, &id)?;
+    let path = package_file_path(&root, &path)?;
+    if !path.is_file() || !is_editable_text_file(&path) {
+        return Err("Skill package file is not an editable text file".into());
+    }
+    let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+    if metadata.len() > 1_048_576 {
+        return Err("Skill package file is too large to edit".into());
+    }
+    std::fs::read_to_string(&path)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))
+}
+
+#[tauri::command]
+pub async fn write_skill_package_file(
+    state: tauri::State<'_, SqliteDbState>,
+    id: String,
+    path: String,
+    content: String,
+) -> Result<Skill, String> {
+    if content.len() > 1_048_576 {
+        return Err("Skill package file is too large to write".into());
+    }
+    let root = skill_package_root(&state, &id)?;
+    let path = package_file_path(&root, &path)?;
+    if !path.is_file() || !is_editable_text_file(&path) {
+        return Err("Skill package file is not an editable text file".into());
+    }
+    std::fs::write(&path, content)
+        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
+    let skill = store::load_skill(&state, &id)?.ok_or_else(|| "Skill not found".to_string())?;
+    store::save_synced_skill(&state, &skill)
+}
+
 #[tauri::command]
 pub async fn add_skill(
     state: tauri::State<'_, SqliteDbState>,
@@ -499,77 +646,112 @@ fn parse_skill_md(path: &Path) -> SkillFileMetadata {
     metadata
 }
 
+fn should_skip_skill_scan_directory(name: &str) -> bool {
+    let normalized = name.to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "$recycle.bin"
+            | "system volume information"
+            | "windows"
+            | "recovery"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | "out"
+            | "coverage"
+            | "vendor"
+            | "hashicorp"
+            | "program files"
+            | "program files (x86)"
+            | "programdata"
+            | "appdata"
+            | ".next"
+            | ".terraform"
+            | ".venv"
+            | "venv"
+            | ".git"
+            | ".hg"
+            | ".svn"
+    ) {
+        return true;
+    }
+    if !name.starts_with('.') {
+        return false;
+    }
+    !matches!(
+        normalized.as_str(),
+        ".agents" | ".claude" | ".codex" | ".cursor" | ".github" | ".wanlaicode" | ".config"
+    )
+}
+
 fn collect_skill_directories(
     root: &Path,
     visited: &mut HashSet<PathBuf>,
     directories: &mut Vec<PathBuf>,
     warnings: &mut Vec<String>,
-    depth: usize,
+    _depth: usize,
     cancelled: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(&Path),
 ) {
-    if cancelled() || directories.len() >= 5_000 {
-        return;
-    }
-    progress(root);
-    if depth > 16 {
-        if warnings.len() < 100 {
-            warnings.push(format!(
-                "Skipped deeply nested directory {}",
-                root.display()
-            ));
-        }
-        return;
-    }
-    let canonical_root = match std::fs::canonicalize(root) {
-        Ok(path) => path,
-        Err(error) => {
-            warnings.push(format!("Cannot access {}: {error}", root.display()));
-            return;
-        }
-    };
-    if !visited.insert(canonical_root) {
-        return;
-    }
-
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) => {
-            warnings.push(format!("Cannot read {}: {error}", root.display()));
-            return;
-        }
-    };
-    for entry in entries.flatten() {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
         if cancelled() || directories.len() >= 5_000 {
-            break;
+            return;
         }
-        let file_name = entry.file_name().to_string_lossy().to_string();
-        if file_name.starts_with('.') || file_name == "node_modules" || file_name == "target" {
+        if visited.len() >= MAX_SKILL_SCAN_DIRECTORIES {
+            if warnings.len() < 100 {
+                warnings.push(format!(
+                    "Stopped after checking {MAX_SKILL_SCAN_DIRECTORIES} directories; narrow the scan roots to search additional projects"
+                ));
+            }
+            return;
+        }
+        progress(&directory);
+        let canonical = match std::fs::canonicalize(&directory) {
+            Ok(path) => path,
+            Err(error) => {
+                if warnings.len() < 100 {
+                    warnings.push(format!("Cannot access {}: {error}", directory.display()));
+                }
+                continue;
+            }
+        };
+        if !visited.insert(canonical) {
             continue;
         }
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if entry
-            .file_type()
-            .map(|kind| kind.is_symlink())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        if path.join("SKILL.md").is_file() {
-            directories.push(path);
-        } else {
-            collect_skill_directories(
-                &path,
-                visited,
-                directories,
-                warnings,
-                depth + 1,
-                cancelled,
-                progress,
-            );
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => {
+                if warnings.len() < 100 {
+                    warnings.push(format!("Cannot read {}: {error}", directory.display()));
+                }
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            if cancelled() || directories.len() >= 5_000 {
+                return;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if should_skip_skill_scan_directory(&file_name) {
+                continue;
+            }
+            let path = entry.path();
+            if is_directory_link(&path, file_type.is_symlink()) {
+                continue;
+            }
+            if path.join("SKILL.md").is_file() {
+                directories.push(path);
+            } else {
+                pending.push(path);
+            }
         }
     }
 }
@@ -592,6 +774,80 @@ pub struct SkillScanResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SkillPathInspection {
+    pub name: String,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub central_path: String,
+    pub target_path: String,
+    pub source_root: String,
+    pub source_relative_path: String,
+    pub source_health: String,
+    pub last_scanned_at: String,
+}
+
+fn inspect_skill_path_inner(path: &Path) -> Result<SkillPathInspection, String> {
+    let path = std::fs::canonicalize(path)
+        .map_err(|error| format!("Cannot access Skill path {}: {error}", path.display()))?;
+    let directory = if path.is_dir() {
+        path
+    } else if path.is_file()
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+    {
+        path.parent()
+            .ok_or_else(|| "Skill file has no parent directory".to_string())?
+            .to_path_buf()
+    } else {
+        return Err("Choose a Skill directory or its SKILL.md file".into());
+    };
+
+    let skill_file = directory.join("SKILL.md");
+    if !skill_file.is_file() {
+        return Err(format!(
+            "No SKILL.md file found in Skill directory: {}",
+            directory.display()
+        ));
+    }
+
+    let metadata = parse_skill_md(&skill_file);
+    let name = metadata.name.unwrap_or_else(|| {
+        directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string()
+    });
+    if name.is_empty() {
+        return Err("Skill directory must have a name".into());
+    }
+    let source_root = directory
+        .parent()
+        .ok_or_else(|| "Skill directory has no parent directory".to_string())?
+        .to_path_buf();
+    let source_relative_path = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Skill directory name is not valid Unicode".to_string())?
+        .to_string();
+    let path = directory.to_string_lossy().to_string();
+
+    Ok(SkillPathInspection {
+        name,
+        description: metadata.description,
+        tags: metadata.tags,
+        central_path: path.clone(),
+        target_path: path,
+        source_root: source_root.to_string_lossy().to_string(),
+        source_relative_path,
+        source_health: "ok".into(),
+        last_scanned_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
 fn configured_skill_roots(state: &SqliteDbState) -> Result<Vec<PathBuf>, String> {
     let configured_roots = load_skill_scan_preferences(state)?.roots;
     Ok(if configured_roots.is_empty() {
@@ -604,36 +860,22 @@ fn configured_skill_roots(state: &SqliteDbState) -> Result<Vec<PathBuf>, String>
     })
 }
 
-fn build_skill_scan_inventory(state: &SqliteDbState) -> Result<SkillScanResult, String> {
-    let existing = store::load_skill_list(state)?;
-    let roots = configured_skill_roots(state)?;
-    let mut directories = Vec::new();
-    let mut warnings = Vec::new();
-    let mut visited = HashSet::new();
-
-    for root in &roots {
-        if !root.is_dir() {
-            continue;
+fn skill_scan_roots(
+    state: &SqliteDbState,
+    scan_all_projects: bool,
+) -> Result<Vec<PathBuf>, String> {
+    let mut roots = configured_skill_roots(state)?;
+    if scan_all_projects {
+        for root in local_fixed_drive_roots() {
+            if !roots
+                .iter()
+                .any(|configured| path_key(configured) == path_key(&root))
+            {
+                roots.push(root);
+            }
         }
-        if root.join("SKILL.md").is_file() {
-            warnings.push(format!(
-                "Ignored root-level SKILL.md in {}; put the Skill in a subdirectory",
-                root.display()
-            ));
-            continue;
-        }
-        collect_skill_directories(
-            root,
-            &mut visited,
-            &mut directories,
-            &mut warnings,
-            0,
-            &|| false,
-            &mut |_| {},
-        );
     }
-
-    build_skill_scan_inventory_from_parts(existing, roots, directories, warnings)
+    Ok(roots)
 }
 
 fn build_skill_scan_inventory_from_parts(
@@ -652,12 +894,15 @@ fn build_skill_scan_inventory_from_parts(
             .to_string();
         let name = metadata.name.unwrap_or(fallback_name);
         if name.is_empty() {
-            warnings.push(format!("Ignored unnamed Skill at {}", dir.display()));
+            if warnings.len() < 100 {
+                warnings.push(format!("Ignored unnamed Skill at {}", dir.display()));
+            }
             continue;
         }
         let source_root = roots
             .iter()
-            .find(|root| dir.starts_with(root))
+            .filter(|root| dir.starts_with(root))
+            .max_by_key(|root| root.components().count())
             .map(|root| root.to_string_lossy().to_string())
             .unwrap_or_default();
         let source_relative_path = Path::new(&source_root)
@@ -751,6 +996,11 @@ pub async fn save_skill_scan_roots(
     roots: Vec<String>,
 ) -> Result<Vec<String>, String> {
     Ok(save_skill_scan_preferences_inner(&state, SkillScanPreferences { roots })?.roots)
+}
+
+#[tauri::command]
+pub async fn inspect_skill_path(path: String) -> Result<SkillPathInspection, String> {
+    inspect_skill_path_inner(Path::new(&path))
 }
 
 #[tauri::command]
@@ -889,9 +1139,10 @@ pub async fn scan_skill_inventory(
     control: tauri::State<'_, crate::scan::ScanControl>,
     app: tauri::AppHandle,
     scan_id: String,
+    scan_all_projects: bool,
 ) -> Result<SkillScanResult, String> {
     let existing = store::load_skill_list(&state)?;
-    let roots = configured_skill_roots(&state)?;
+    let roots = skill_scan_roots(&state, scan_all_projects)?;
     let worker_roots = roots.clone();
     let token = control.start(&scan_id)?;
     let worker_id = scan_id.clone();
@@ -922,10 +1173,12 @@ pub async fn scan_skill_inventory(
                 continue;
             }
             if root.join("SKILL.md").is_file() {
-                warnings.push(format!(
-                    "Ignored root-level SKILL.md in {}; put the Skill in a subdirectory",
-                    root.display()
-                ));
+                if warnings.len() < 100 {
+                    warnings.push(format!(
+                        "Ignored root-level SKILL.md in {}; put the Skill in a subdirectory",
+                        root.display()
+                    ));
+                }
                 continue;
             }
             collect_skill_directories(
@@ -954,13 +1207,42 @@ pub async fn scan_skill_inventory(
 pub async fn adopt_scanned_skills(
     state: tauri::State<'_, SqliteDbState>,
     paths: Vec<String>,
+    scan_all_projects: bool,
 ) -> Result<Vec<Skill>, String> {
-    let scan = build_skill_scan_inventory(&state)?;
-    let selected_paths: HashSet<String> = paths.into_iter().collect();
+    let existing = store::load_skill_list(&state)?;
+    let roots = skill_scan_roots(&state, scan_all_projects)?;
+    let canonical_roots = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    let mut directories = Vec::new();
+    for path in paths {
+        let directory = std::fs::canonicalize(PathBuf::from(&path))
+            .map_err(|error| format!("Cannot access scanned Skill {path}: {error}"))?;
+        if !directory.is_dir() || !directory.join("SKILL.md").is_file() {
+            return Err(format!(
+                "Scanned Skill is no longer a valid Skill directory: {}",
+                directory.display()
+            ));
+        }
+        if !canonical_roots
+            .iter()
+            .any(|root| is_strict_descendant(&directory, root))
+        {
+            return Err(format!(
+                "Scanned Skill is outside the selected scan scope: {}",
+                directory.display()
+            ));
+        }
+        if seen.insert(path_key(&directory)) {
+            directories.push(directory);
+        }
+    }
+    let scan = build_skill_scan_inventory_from_parts(existing, roots, directories, Vec::new())?;
     let payloads = scan
         .candidates
         .into_iter()
-        .filter(|candidate| selected_paths.contains(&candidate.absolute_path))
         .filter_map(|candidate| {
             if candidate.status != "new" {
                 return None;
@@ -988,11 +1270,16 @@ pub async fn adopt_scanned_skills(
 #[cfg(test)]
 mod tests {
     use super::{
-        import_skill_payloads_transactional, is_strict_descendant, replace_managed_directory,
-        validate_git_source, validate_skill_name, MANAGED_TARGET_MARKER,
+        collect_skill_directories, collect_skill_package_entries,
+        import_skill_payloads_transactional, inspect_skill_path_inner, is_editable_text_file,
+        is_strict_descendant, package_file_path, path_key, replace_managed_directory,
+        should_skip_skill_scan_directory, skill_scan_roots, validate_git_source,
+        validate_skill_name, MANAGED_TARGET_MARKER,
     };
     use crate::db::SqliteDbState;
     use crate::skills::{store, types::CreateSkillPayload};
+    use std::collections::HashSet;
+    use std::path::Path;
 
     #[test]
     fn skill_names_cannot_escape_the_central_directory() {
@@ -1066,5 +1353,186 @@ mod tests {
         assert!(store::load_skill_list(&state).unwrap().is_empty());
         drop(state);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skill_path_inspection_reads_frontmatter_from_directory_or_skill_file() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-inspection-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let skill = root.join("review-pack");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: review-pack\ndescription: Review pull requests\ntags: [review, quality]\n---\n",
+        )
+        .unwrap();
+
+        let from_directory = inspect_skill_path_inner(&skill).unwrap();
+        let from_file = inspect_skill_path_inner(&skill.join("SKILL.md")).unwrap();
+
+        assert_eq!(from_directory.name, "review-pack");
+        assert_eq!(
+            from_directory.description.as_deref(),
+            Some("Review pull requests")
+        );
+        assert_eq!(from_directory.tags, vec!["review", "quality"]);
+        assert_eq!(from_directory.central_path, from_file.central_path);
+        assert_eq!(from_directory.source_relative_path, "review-pack");
+        assert!(inspect_skill_path_inner(&root).is_err());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skill_package_files_stay_within_the_skill_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-package-files-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let package = root.join("skill");
+        std::fs::create_dir_all(package.join("scripts")).unwrap();
+        std::fs::write(package.join("SKILL.md"), "initial").unwrap();
+        std::fs::write(
+            package.join("scripts").join("helper.ts"),
+            "export const value = 1;",
+        )
+        .unwrap();
+        std::fs::write(package.join("logo.png"), [0_u8, 1, 2]).unwrap();
+
+        let package = std::fs::canonicalize(&package).unwrap();
+        let mut entries = Vec::new();
+        collect_skill_package_entries(&package, &package, &mut entries, 0).unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == "SKILL.md" && entry.editable));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == "scripts" && entry.is_dir));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == "scripts/helper.ts" && entry.editable));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == "logo.png" && !entry.editable));
+        assert!(is_editable_text_file(&package.join("SKILL.md")));
+        assert!(!is_editable_text_file(&package.join("logo.png")));
+        assert!(package_file_path(&package, "scripts/helper.ts").is_ok());
+        assert!(package_file_path(&package, "../outside.md").is_err());
+        assert!(package_file_path(&package, "logo.png").is_ok());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_discovers_skills_in_supported_hidden_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-project-skill-scan-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let project_skill = root.join(".agents").join("skills").join("project-review");
+        let ignored_git_skill = root.join(".git").join("skills").join("ignored");
+        let ignored_installer_skill = root
+            .join("HashiCorp")
+            .join("embedded")
+            .join("bin")
+            .join("ignored");
+        std::fs::create_dir_all(&project_skill).unwrap();
+        std::fs::create_dir_all(&ignored_git_skill).unwrap();
+        std::fs::create_dir_all(&ignored_installer_skill).unwrap();
+        std::fs::write(
+            project_skill.join("SKILL.md"),
+            "---\nname: project-review\n---",
+        )
+        .unwrap();
+        std::fs::write(
+            ignored_git_skill.join("SKILL.md"),
+            "---\nname: ignored\n---",
+        )
+        .unwrap();
+        std::fs::write(
+            ignored_installer_skill.join("SKILL.md"),
+            "---\nname: ignored-installer\n---",
+        )
+        .unwrap();
+
+        let mut visited = HashSet::new();
+        let mut directories = Vec::new();
+        let mut warnings = Vec::new();
+        collect_skill_directories(
+            &root,
+            &mut visited,
+            &mut directories,
+            &mut warnings,
+            0,
+            &|| false,
+            &mut |_| {},
+        );
+
+        assert!(directories.contains(&project_skill));
+        assert!(!directories.contains(&ignored_git_skill));
+        assert!(!directories.contains(&ignored_installer_skill));
+        assert!(warnings.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_skips_installer_and_package_cache_directories() {
+        for directory in [
+            "HashiCorp",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "AppData",
+            ".next",
+            ".terraform",
+            ".venv",
+            "venv",
+        ] {
+            assert!(should_skip_skill_scan_directory(directory), "{directory}");
+        }
+        assert!(!should_skip_skill_scan_directory("workspace"));
+        assert!(!should_skip_skill_scan_directory(".agents"));
+    }
+
+    #[test]
+    fn all_project_scan_adds_every_local_fixed_drive() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-all-project-roots-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = SqliteDbState::new(&root).unwrap();
+
+        let scoped = skill_scan_roots(&state, false).unwrap();
+        let all_projects = skill_scan_roots(&state, true).unwrap();
+        assert!(all_projects.len() >= scoped.len());
+        for drive in crate::scan::local_fixed_drive_roots() {
+            assert!(all_projects
+                .iter()
+                .any(|root| path_key(root) == path_key(&drive)));
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_honors_cancellation_before_traversal() {
+        let mut visited = HashSet::new();
+        let mut directories = Vec::new();
+        let mut warnings = Vec::new();
+        collect_skill_directories(
+            Path::new("unused"),
+            &mut visited,
+            &mut directories,
+            &mut warnings,
+            0,
+            &|| true,
+            &mut |_| panic!("cancelled scans must not report progress"),
+        );
+
+        assert!(visited.is_empty());
+        assert!(directories.is_empty());
+        assert!(warnings.is_empty());
     }
 }

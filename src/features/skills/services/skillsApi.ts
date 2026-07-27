@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import type { Skill, CreateSkillPayload, UpdateSkillPayload, SkillScanResult } from '../types'
+import type { Skill, CreateSkillPayload, UpdateSkillPayload, SkillPackageEntry, SkillPathInspection, SkillScanResult } from '../types'
 import type { JsonImportPreviewResult } from '@/features/discovery/types'
 
 export async function getSkillList(): Promise<Skill[]> {
@@ -46,12 +46,28 @@ export async function exportSkills(ids: string[]): Promise<string> {
   return invoke<string>('export_skills', { ids })
 }
 
-export async function scanSkillInventory(scanId: string): Promise<SkillScanResult> {
-  return invoke<SkillScanResult>('scan_skill_inventory', { scanId })
+export async function listSkillPackageFiles(id: string): Promise<SkillPackageEntry[]> {
+  return invoke<SkillPackageEntry[]>('list_skill_package_files', { id })
 }
 
-export async function adoptScannedSkills(paths: string[]): Promise<Skill[]> {
-  return invoke<Skill[]>('adopt_scanned_skills', { paths })
+export async function readSkillPackageFile(id: string, path: string): Promise<string> {
+  return invoke<string>('read_skill_package_file', { id, path })
+}
+
+export async function writeSkillPackageFile(id: string, path: string, content: string): Promise<Skill> {
+  return invoke<Skill>('write_skill_package_file', { id, path, content })
+}
+
+export async function inspectSkillPath(path: string): Promise<SkillPathInspection> {
+  return invoke<SkillPathInspection>('inspect_skill_path', { path })
+}
+
+export async function scanSkillInventory(scanId: string, scanAllProjects = false): Promise<SkillScanResult> {
+  return invoke<SkillScanResult>('scan_skill_inventory', { scanId, scanAllProjects })
+}
+
+export async function adoptScannedSkills(paths: string[], scanAllProjects = false): Promise<Skill[]> {
+  return invoke<Skill[]>('adopt_scanned_skills', { paths, scanAllProjects })
 }
 
 export async function getSkillScanRoots(): Promise<string[]> {

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, Search, Upload, Download, Pencil, Trash2, GitBranch, Folder, RefreshCw, FolderSync, FileText, Save, Settings2, X } from 'lucide-react'
+import { Plus, Search, Upload, Download, Pencil, Trash2, GitBranch, Folder, FolderOpen, HardDrive, RefreshCw, FolderSync, FileText, Save, Settings2, X } from 'lucide-react'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Textarea } from '@/components/ui/textarea'
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
@@ -13,6 +13,7 @@ import { useSkillsStore } from '../stores/skillsStore'
 import type { Skill, CreateSkillPayload, SkillScanResult } from '../types'
 import * as api from '../services/skillsApi'
 import AddSkillDialog from '../components/AddSkillDialog'
+import SkillPackageDialog from '../components/SkillPackageDialog'
 import DiscoveryPreviewDialog, { type DiscoveryPreviewItem } from '@/features/discovery/components/DiscoveryPreviewDialog'
 import { getDiscoveryCopy } from '@/features/discovery/copy'
 import JsonImportPreviewDialog from '@/features/discovery/components/JsonImportPreviewDialog'
@@ -37,15 +38,14 @@ export default function SkillsPage() {
   const [sourceFilter, setSourceFilter] = useState('all')
   const [groupingMode, setGroupingMode] = useState<SkillGroupingMode>('source')
   const [groupFilter, setGroupFilter] = useState('all')
-  const [fileSkill, setFileSkill] = useState<Skill | null>(null)
-  const [fileContent, setFileContent] = useState('')
-  const [fileLoading, setFileLoading] = useState(false)
+  const [packageSkill, setPackageSkill] = useState<Skill | null>(null)
   const [scanRootsOpen, setScanRootsOpen] = useState(false)
   const [scanRoots, setScanRoots] = useState<string[]>([])
   const [scanRootsLoading, setScanRootsLoading] = useState(false)
   const [scanResult, setScanResult] = useState<SkillScanResult | null>(null)
   const [selectedScanPaths, setSelectedScanPaths] = useState<string[]>([])
   const [scanSubmitting, setScanSubmitting] = useState(false)
+  const [scanAllProjects, setScanAllProjects] = useState(false)
 
   const openScanRoots = async () => {
     setScanRootsLoading(true)
@@ -75,6 +75,20 @@ export default function SkillsPage() {
 
   const updateScanRoot = (index: number, value: string) => {
     setScanRoots((roots) => roots.map((root, rootIndex) => rootIndex === index ? value : root))
+  }
+
+  const chooseProjectScanRoot = async () => {
+    try {
+      const selected = await openDialog({ directory: true, multiple: false })
+      if (!selected || typeof selected !== 'string') return
+      setScanRoots((roots) => (
+        roots.some((root) => root.trim().toLowerCase() === selected.trim().toLowerCase())
+          ? roots
+          : [...roots, selected]
+      ))
+    } catch {
+      toast.error('项目目录选择需要在桌面应用中操作')
+    }
   }
 
   useEffect(() => { loadSkills() }, [loadSkills])
@@ -126,11 +140,12 @@ export default function SkillsPage() {
     }
   }
 
-  const handleDetect = async () => {
+  const handleDetect = async (allProjects: boolean) => {
     setScanSubmitting(true)
+    setScanAllProjects(allProjects)
     const scanId = scanProgress.begin()
     try {
-      const result = await api.scanSkillInventory(scanId)
+      const result = await api.scanSkillInventory(scanId, allProjects)
       setScanResult(result)
       setSelectedScanPaths(result.candidates.filter((candidate) => candidate.status === 'new').map((candidate) => candidate.absolute_path))
     } catch (error) {
@@ -145,7 +160,7 @@ export default function SkillsPage() {
     if (selectedScanPaths.length === 0) return
     setScanSubmitting(true)
     try {
-      const adopted = await api.adoptScannedSkills(selectedScanPaths)
+      const adopted = await api.adoptScannedSkills(selectedScanPaths, scanAllProjects)
       adopted.forEach(addSkill)
       setScanResult(null)
       setSelectedScanPaths([])
@@ -154,32 +169,6 @@ export default function SkillsPage() {
       toast.error(String(error))
     } finally {
       setScanSubmitting(false)
-    }
-  }
-
-  const handleOpenFile = async (skill: Skill) => {
-    setFileSkill(skill)
-    setFileLoading(true)
-    try {
-      setFileContent(await api.readSkillFile(skill.id))
-    } catch (error) {
-      toast.error(String(error))
-    } finally {
-      setFileLoading(false)
-    }
-  }
-
-  const handleSaveFile = async () => {
-    if (!fileSkill) return
-    setFileLoading(true)
-    try {
-      updateSkillInList(await api.writeSkillFile(fileSkill.id, fileContent))
-      toast.success(t('skills.skill_file_saved'))
-      setFileSkill(null)
-    } catch (error) {
-      toast.error(String(error))
-    } finally {
-      setFileLoading(false)
     }
   }
 
@@ -202,8 +191,11 @@ export default function SkillsPage() {
           <Button variant="outline" size="icon" onClick={openScanRoots} disabled={scanRootsLoading} title="管理扫描目录">
             <Settings2 className="h-4 w-4" />
           </Button>
-          <Button variant="outline" size="sm" onClick={handleDetect} disabled={scanSubmitting}>
+          <Button variant="outline" size="sm" onClick={() => void handleDetect(false)} disabled={scanSubmitting}>
             <FolderSync className={`mr-1 h-4 w-4 ${scanSubmitting ? 'animate-spin' : ''}`} />{t('tools.scan')}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void handleDetect(true)} disabled={scanSubmitting} title="枚举本机固定磁盘并扫描所有项目中的 Skill">
+            <HardDrive className={`mr-1 h-4 w-4 ${scanSubmitting && scanAllProjects ? 'animate-pulse' : ''}`} />扫描全部项目
           </Button>
           <Button size="sm" onClick={() => { setEditingSkill(null); setDialogOpen(true) }}>
             <Plus className="mr-1 h-4 w-4" />{t('skills.add_skill')}
@@ -291,7 +283,7 @@ export default function SkillsPage() {
                   </div>
                 </div>
                  <div className="flex gap-1">
-                   <Button variant="ghost" size="icon" title="查看/编辑 SKILL.md" onClick={() => handleOpenFile(skill)}><FileText className="h-4 w-4" /></Button>
+                    <Button variant="ghost" size="icon" title="打开目录包" onClick={() => setPackageSkill(skill)}><FileText className="h-4 w-4" /></Button>
                    {skill.source_type === 'git' && <Button variant="ghost" size="icon" onClick={() => handleSync(skill)} disabled={syncingId === skill.id} title="Synchronize"><RefreshCw className={`h-4 w-4 ${syncingId === skill.id ? 'animate-spin' : ''}`} /></Button>}
                    <Button variant="ghost" size="icon" onClick={() => { setEditingSkill(skill); setDialogOpen(true) }}><Pencil className="h-4 w-4" /></Button>
                   <Button variant="ghost" size="icon" onClick={() => setDeleteTarget(skill)}><Trash2 className="h-4 w-4 text-status-error" /></Button>
@@ -329,6 +321,7 @@ export default function SkillsPage() {
           if (!open) {
             setScanResult(null)
             setSelectedScanPaths([])
+            setScanAllProjects(false)
           }
         }}
         onSelectedKeysChange={setSelectedScanPaths}
@@ -337,7 +330,9 @@ export default function SkillsPage() {
       <ScanProgressDialog
         progress={scanProgress.progress}
         cancelling={scanProgress.cancelling}
-        title={i18n.language.toLowerCase().startsWith('zh') ? '正在扫描技能' : 'Scanning Skills'}
+        title={i18n.language.toLowerCase().startsWith('zh')
+          ? (scanAllProjects ? '正在扫描全部项目 Skill' : '正在扫描技能')
+          : (scanAllProjects ? 'Scanning Skills Across All Projects' : 'Scanning Skills')}
         scanningLabel={i18n.language.toLowerCase().startsWith('zh') ? '已检查目录' : 'Directories checked'}
         cancellingLabel={i18n.language.toLowerCase().startsWith('zh') ? '正在取消' : 'Cancelling'}
         cancelLabel={i18n.language.toLowerCase().startsWith('zh') ? '取消扫描' : 'Cancel scan'}
@@ -347,7 +342,9 @@ export default function SkillsPage() {
         <DialogContent className="max-w-2xl">
           <DialogHeader><DialogTitle>技能扫描目录</DialogTitle></DialogHeader>
           <div className="space-y-3">
-            <p className="text-sm text-text-secondary">扫描会递归查找所有子目录中的 SKILL.md。每个目录都是独立来源，可按需添加或移除。</p>
+            <p className="text-sm text-text-secondary">
+              可添加用户级 Skill 集合或任意项目根目录。扫描会识别项目内 .agents、.claude、.codex、.cursor、.github 等目录下的 SKILL.md，并在预览确认后采纳。
+            </p>
             {scanRoots.map((root, index) => (
               <div key={`${index}-${root}`} className="flex items-center gap-2">
                 <Input value={root} onChange={(event) => updateScanRoot(index, event.target.value)} placeholder="C:\\Users\\you\\.agents\\skills" />
@@ -356,9 +353,14 @@ export default function SkillsPage() {
                 </Button>
               </div>
             ))}
-            <Button variant="outline" size="sm" onClick={() => setScanRoots((roots) => [...roots, ''])}>
-              <Plus className="mr-1 h-4 w-4" />添加目录
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={() => void chooseProjectScanRoot()}>
+                <FolderOpen className="mr-1 h-4 w-4" />选择项目目录
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setScanRoots((roots) => [...roots, ''])}>
+                <Plus className="mr-1 h-4 w-4" />手动添加目录
+              </Button>
+            </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setScanRootsOpen(false)} disabled={scanRootsLoading}>{t('common.cancel')}</Button>
@@ -390,16 +392,7 @@ export default function SkillsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <Dialog open={!!fileSkill} onOpenChange={() => setFileSkill(null)}>
-        <DialogContent className="max-h-[85vh] max-w-4xl overflow-auto">
-          <DialogHeader><DialogTitle>{fileSkill?.name} / SKILL.md</DialogTitle></DialogHeader>
-          <Textarea value={fileContent} onChange={(event) => setFileContent(event.target.value)} className="min-h-[55vh] font-mono text-sm" disabled={fileLoading} />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setFileSkill(null)}>{t('common.cancel')}</Button>
-            <Button onClick={handleSaveFile} disabled={fileLoading}><Save className="mr-1 h-4 w-4" />{t('common.save')}</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <SkillPackageDialog skill={packageSkill} onClose={() => setPackageSkill(null)} onSkillUpdated={updateSkillInList} />
     </div>
   )
 }
