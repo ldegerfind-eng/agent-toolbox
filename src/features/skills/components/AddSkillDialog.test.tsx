@@ -3,13 +3,15 @@ import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import AddSkillDialog from './AddSkillDialog'
 
-const { inspectSkillPathMock, openDialogMock, onDragDropEventMock } = vi.hoisted(() => ({
+const { getSkillTargetRootsMock, inspectSkillPathMock, openDialogMock, onDragDropEventMock } = vi.hoisted(() => ({
+  getSkillTargetRootsMock: vi.fn(),
   inspectSkillPathMock: vi.fn(),
   openDialogMock: vi.fn(),
   onDragDropEventMock: vi.fn(),
 }))
 
 vi.mock('../services/skillsApi', () => ({
+  getSkillTargetRoots: getSkillTargetRootsMock,
   inspectSkillPath: inspectSkillPathMock,
 }))
 
@@ -24,6 +26,8 @@ vi.mock('@tauri-apps/api/webviewWindow', () => ({
 describe('AddSkillDialog', () => {
   beforeEach(() => {
     inspectSkillPathMock.mockReset()
+    getSkillTargetRootsMock.mockReset()
+    getSkillTargetRootsMock.mockResolvedValue([])
     openDialogMock.mockReset()
     onDragDropEventMock.mockReset()
     onDragDropEventMock.mockResolvedValue(vi.fn())
@@ -93,5 +97,30 @@ describe('AddSkillDialog', () => {
 
     expect(inspectSkillPathMock).toHaveBeenCalledWith('D:\\skills\\dropped-pack\\SKILL.md')
     expect(screen.getByPlaceholderText('my-code-review-skill')).toHaveValue('dropped-pack')
+  })
+
+  it('builds a Git deployment target under a configured Skill root', async () => {
+    const user = userEvent.setup()
+    const onSubmit = vi.fn().mockResolvedValue(undefined)
+    getSkillTargetRootsMock.mockResolvedValue(['D:\\workspace\\.agents\\skills'])
+
+    render(<AddSkillDialog open onClose={vi.fn()} onSubmit={onSubmit} />)
+
+    await user.click(screen.getByRole('combobox'))
+    await user.click(screen.getByRole('option', { name: 'Git' }))
+    await waitFor(() => expect(getSkillTargetRootsMock).toHaveBeenCalled())
+
+    await user.type(screen.getByPlaceholderText('my-code-review-skill'), 'repo-review')
+    await user.type(screen.getByPlaceholderText('https://github.com/user/skill-repo'), 'https://github.com/example/repo-review.git')
+    await user.selectOptions(screen.getByRole('combobox', { name: '同步目标根目录' }), 'D:\\workspace\\.agents\\skills')
+
+    expect(screen.getByPlaceholderText('选择目标根目录后自动生成')).toHaveValue('D:\\workspace\\.agents\\skills\\repo-review')
+    await user.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      source_type: 'git',
+      source_url: 'https://github.com/example/repo-review.git',
+      target_path: 'D:\\workspace\\.agents\\skills\\repo-review',
+    })))
   })
 })

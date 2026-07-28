@@ -85,6 +85,8 @@ pub fn run() {
             skills::commands::get_skill_scan_roots,
             skills::commands::save_skill_scan_roots,
             skills::commands::inspect_skill_path,
+            skills::commands::get_skill_target_roots,
+            skills::commands::check_skill_health,
             mcp::commands::get_mcp_list,
             mcp::commands::get_mcp_detail,
             mcp::commands::add_mcp,

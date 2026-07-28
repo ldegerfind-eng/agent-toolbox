@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, Search, Upload, Download, Pencil, Trash2, GitBranch, Folder, FolderOpen, HardDrive, RefreshCw, FolderSync, FileText, Save, Settings2, X } from 'lucide-react'
+import { Plus, Search, Upload, Download, Pencil, Trash2, GitBranch, Folder, FolderOpen, HardDrive, RefreshCw, FolderSync, FileText, Save, Settings2, X, HeartPulse } from 'lucide-react'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { useSkillsStore } from '../stores/skillsStore'
-import type { Skill, CreateSkillPayload, SkillScanResult } from '../types'
+import type { Skill, CreateSkillPayload, SkillScanResult, SkillScanScope } from '../types'
 import * as api from '../services/skillsApi'
 import AddSkillDialog from '../components/AddSkillDialog'
 import SkillPackageDialog from '../components/SkillPackageDialog'
@@ -35,6 +35,8 @@ export default function SkillsPage() {
   const [importOpen, setImportOpen] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<Skill | null>(null)
   const [syncingId, setSyncingId] = useState<string | null>(null)
+  const [checkingHealth, setCheckingHealth] = useState(false)
+  const [checkingHealthId, setCheckingHealthId] = useState<string | null>(null)
   const [sourceFilter, setSourceFilter] = useState('all')
   const [groupingMode, setGroupingMode] = useState<SkillGroupingMode>('source')
   const [groupFilter, setGroupFilter] = useState('all')
@@ -45,7 +47,9 @@ export default function SkillsPage() {
   const [scanResult, setScanResult] = useState<SkillScanResult | null>(null)
   const [selectedScanPaths, setSelectedScanPaths] = useState<string[]>([])
   const [scanSubmitting, setScanSubmitting] = useState(false)
-  const [scanAllProjects, setScanAllProjects] = useState(false)
+  const [scanScope, setScanScope] = useState<SkillScanScope>({ mode: 'configured', roots: [] })
+  const [scanScopeOpen, setScanScopeOpen] = useState(false)
+  const [selectedScanRoots, setSelectedScanRoots] = useState<string[]>([])
 
   const openScanRoots = async () => {
     setScanRootsLoading(true)
@@ -140,12 +144,27 @@ export default function SkillsPage() {
     }
   }
 
-  const handleDetect = async (allProjects: boolean) => {
+  const handleCheckHealth = async (ids: string[] = []) => {
+    if (ids.length === 0) setCheckingHealth(true)
+    else setCheckingHealthId(ids[0])
+    try {
+      const checked = await api.checkSkillHealth(ids)
+      checked.forEach((skill) => updateSkillInList(skill))
+      toast.success(ids.length === 1 ? 'Skill 健康状态已更新' : `已检查 ${checked.length} 个 Skill`)
+    } catch (error) {
+      toast.error(String(error))
+    } finally {
+      setCheckingHealth(false)
+      setCheckingHealthId(null)
+    }
+  }
+
+  const handleDetect = async (scope: SkillScanScope) => {
     setScanSubmitting(true)
-    setScanAllProjects(allProjects)
+    setScanScope(scope)
     const scanId = scanProgress.begin()
     try {
-      const result = await api.scanSkillInventory(scanId, allProjects)
+      const result = await api.scanSkillInventory(scanId, scope)
       setScanResult(result)
       setSelectedScanPaths(result.candidates.filter((candidate) => candidate.status === 'new').map((candidate) => candidate.absolute_path))
     } catch (error) {
@@ -160,7 +179,10 @@ export default function SkillsPage() {
     if (selectedScanPaths.length === 0) return
     setScanSubmitting(true)
     try {
-      const adopted = await api.adoptScannedSkills(selectedScanPaths, scanAllProjects)
+      const independentPaths = (scanResult?.candidates ?? [])
+        .filter((candidate) => candidate.status === 'name_conflict' && selectedScanPaths.includes(candidate.absolute_path))
+        .map((candidate) => candidate.absolute_path)
+      const adopted = await api.adoptScannedSkills(selectedScanPaths, scanScope, independentPaths)
       adopted.forEach(addSkill)
       setScanResult(null)
       setSelectedScanPaths([])
@@ -170,6 +192,24 @@ export default function SkillsPage() {
     } finally {
       setScanSubmitting(false)
     }
+  }
+
+  const addSelectedScanRoot = async () => {
+    try {
+      const selected = await openDialog({ directory: true, multiple: false })
+      if (!selected || typeof selected !== 'string') return
+      setSelectedScanRoots((roots) => roots.some((root) => root.toLowerCase() === selected.toLowerCase()) ? roots : [...roots, selected])
+    } catch {
+      toast.error('项目目录选择需要在桌面应用中操作')
+    }
+  }
+
+  const startScopedScan = () => {
+    const scope: SkillScanScope = selectedScanRoots.length > 0
+      ? { mode: 'selectedRoots', roots: selectedScanRoots }
+      : { mode: 'allProjects', roots: [] }
+    setScanScopeOpen(false)
+    void handleDetect(scope)
   }
 
   return (
@@ -191,11 +231,14 @@ export default function SkillsPage() {
           <Button variant="outline" size="icon" onClick={openScanRoots} disabled={scanRootsLoading} title="管理扫描目录">
             <Settings2 className="h-4 w-4" />
           </Button>
-          <Button variant="outline" size="sm" onClick={() => void handleDetect(false)} disabled={scanSubmitting}>
+          <Button variant="outline" size="sm" onClick={() => void handleDetect({ mode: 'configured', roots: [] })} disabled={scanSubmitting}>
             <FolderSync className={`mr-1 h-4 w-4 ${scanSubmitting ? 'animate-spin' : ''}`} />{t('tools.scan')}
           </Button>
-          <Button variant="outline" size="sm" onClick={() => void handleDetect(true)} disabled={scanSubmitting} title="枚举本机固定磁盘并扫描所有项目中的 Skill">
-            <HardDrive className={`mr-1 h-4 w-4 ${scanSubmitting && scanAllProjects ? 'animate-pulse' : ''}`} />扫描全部项目
+          <Button variant="outline" size="sm" onClick={() => setScanScopeOpen(true)} disabled={scanSubmitting} title="选择扫描全部固定磁盘或指定项目目录">
+            <HardDrive className={`mr-1 h-4 w-4 ${scanSubmitting && scanScope.mode !== 'configured' ? 'animate-pulse' : ''}`} />扫描项目
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void handleCheckHealth()} disabled={checkingHealth || skills.length === 0}>
+            <HeartPulse className={`mr-1 h-4 w-4 ${checkingHealth ? 'animate-pulse' : ''}`} />检查健康
           </Button>
           <Button size="sm" onClick={() => { setEditingSkill(null); setDialogOpen(true) }}>
             <Plus className="mr-1 h-4 w-4" />{t('skills.add_skill')}
@@ -276,15 +319,17 @@ export default function SkillsPage() {
                     <p className="font-medium text-text-primary">{skill.name}</p>
                     <p className="text-sm text-text-muted">{getSkillSubtitle(skill)}</p>
                   </div>
-                  <div className="flex gap-1">
-                    {getSkillBadges(skill).map((badge) => (
-                      <Badge key={`${skill.id}-${badge}`} variant="outline" className="text-xs">{badge}</Badge>
-                    ))}
+                   <div className="flex gap-1">
+                     {getSkillBadges(skill).map((badge) => (
+                       <Badge key={`${skill.id}-${badge}`} variant="outline" className="text-xs">{badge}</Badge>
+                     ))}
+                     <Badge variant="outline" title={skill.health_message} className={healthBadgeClass(skill.source_health)}>{healthLabel(skill.source_health)}</Badge>
                   </div>
                 </div>
                  <div className="flex gap-1">
                     <Button variant="ghost" size="icon" title="打开目录包" onClick={() => setPackageSkill(skill)}><FileText className="h-4 w-4" /></Button>
-                   {skill.source_type === 'git' && <Button variant="ghost" size="icon" onClick={() => handleSync(skill)} disabled={syncingId === skill.id} title="Synchronize"><RefreshCw className={`h-4 w-4 ${syncingId === skill.id ? 'animate-spin' : ''}`} /></Button>}
+                    {skill.source_type === 'git' && <Button variant="ghost" size="icon" onClick={() => handleSync(skill)} disabled={syncingId === skill.id} title="Synchronize"><RefreshCw className={`h-4 w-4 ${syncingId === skill.id ? 'animate-spin' : ''}`} /></Button>}
+                    <Button variant="ghost" size="icon" title={skill.health_message || `检查 ${skill.name} 的健康状态`} onClick={() => void handleCheckHealth([skill.id])} disabled={checkingHealthId === skill.id}><HeartPulse className={`h-4 w-4 ${checkingHealthId === skill.id ? 'animate-pulse' : ''}`} /></Button>
                    <Button variant="ghost" size="icon" onClick={() => { setEditingSkill(skill); setDialogOpen(true) }}><Pencil className="h-4 w-4" /></Button>
                   <Button variant="ghost" size="icon" onClick={() => setDeleteTarget(skill)}><Trash2 className="h-4 w-4 text-status-error" /></Button>
                 </div>
@@ -304,11 +349,13 @@ export default function SkillsPage() {
           description: candidate.description,
           source: `${candidate.source_root} / ${candidate.source_relative_path}`,
           preview: candidate.absolute_path,
-          status: candidate.status === 'name_conflict' ? 'duplicate' : candidate.status,
-          message: candidate.message,
+          status: candidate.status === 'name_conflict' ? 'new' : candidate.status,
+          message: candidate.status === 'name_conflict'
+            ? '同名 Skill；勾选后将作为独立副本导入。'
+            : candidate.message,
           tags: candidate.tags,
         }))}
-        warnings={scanResult?.warnings}
+        warnings={scanResult ? buildScanWarnings(scanResult) : []}
         selectedKeys={selectedScanPaths}
         statusLabels={discoveryCopy.status}
         selectAllLabel={discoveryCopy.selectAll}
@@ -321,7 +368,7 @@ export default function SkillsPage() {
           if (!open) {
             setScanResult(null)
             setSelectedScanPaths([])
-            setScanAllProjects(false)
+            setScanScope({ mode: 'configured', roots: [] })
           }
         }}
         onSelectedKeysChange={setSelectedScanPaths}
@@ -331,8 +378,8 @@ export default function SkillsPage() {
         progress={scanProgress.progress}
         cancelling={scanProgress.cancelling}
         title={i18n.language.toLowerCase().startsWith('zh')
-          ? (scanAllProjects ? '正在扫描全部项目 Skill' : '正在扫描技能')
-          : (scanAllProjects ? 'Scanning Skills Across All Projects' : 'Scanning Skills')}
+          ? (scanScope.mode === 'configured' ? '正在扫描技能' : '正在扫描项目 Skill')
+          : (scanScope.mode === 'configured' ? 'Scanning Skills' : 'Scanning Project Skills')}
         scanningLabel={i18n.language.toLowerCase().startsWith('zh') ? '已检查目录' : 'Directories checked'}
         cancellingLabel={i18n.language.toLowerCase().startsWith('zh') ? '正在取消' : 'Cancelling'}
         cancelLabel={i18n.language.toLowerCase().startsWith('zh') ? '取消扫描' : 'Cancel scan'}
@@ -365,6 +412,27 @@ export default function SkillsPage() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setScanRootsOpen(false)} disabled={scanRootsLoading}>{t('common.cancel')}</Button>
             <Button onClick={saveScanRoots} disabled={scanRootsLoading}><Save className="mr-1 h-4 w-4" />{t('common.save')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={scanScopeOpen} onOpenChange={setScanScopeOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader><DialogTitle>选择项目扫描范围</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-text-secondary">未选择项目目录时，将枚举本机固定磁盘。选择目录后，只扫描这些目录及其项目级 Skill 配置。</p>
+            <div className="space-y-2">
+              {selectedScanRoots.map((root) => (
+                <div key={root} className="flex items-center gap-2">
+                  <Input value={root} readOnly />
+                  <Button variant="ghost" size="icon" title="移除目录" onClick={() => setSelectedScanRoots((roots) => roots.filter((item) => item !== root))}><X className="h-4 w-4 text-status-error" /></Button>
+                </div>
+              ))}
+            </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => void addSelectedScanRoot()}><FolderOpen className="mr-1 h-4 w-4" />选择项目目录</Button>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setScanScopeOpen(false)}>{t('common.cancel')}</Button>
+            <Button onClick={startScopedScan}><HardDrive className="mr-1 h-4 w-4" />{selectedScanRoots.length > 0 ? `扫描 ${selectedScanRoots.length} 个目录` : '扫描全部固定磁盘'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -401,6 +469,28 @@ function getSkillSubtitle(skill: Skill) {
   return getSkillSourcePath(skill)
 }
 
+function buildScanWarnings(scan: SkillScanResult) {
+  const summary = `已检查 ${scan.scanned_directories} 个目录，发现 ${scan.candidates.length} 个 Skill，扫描范围：${scan.roots.join('、') || '无'}`
+  return scan.complete ? [summary, ...scan.warnings] : [`扫描结果不完整。${summary}`, ...scan.warnings]
+}
+
+function healthLabel(health: string) {
+  switch (health) {
+    case 'ok': return '正常'
+    case 'missing': return '缺失'
+    case 'stale': return '需同步'
+    case 'error': return '异常'
+    default: return '未检查'
+  }
+}
+
+function healthBadgeClass(health: string) {
+  if (health === 'ok') return 'border-status-success/40 text-status-success'
+  if (health === 'missing' || health === 'error') return 'border-status-error/40 text-status-error'
+  if (health === 'stale') return 'border-status-warning/40 text-status-warning'
+  return 'text-text-muted'
+}
+
 function getSkillSourcePath(skill: Skill) {
   if (skill.source_root) {
     return `${skill.source_root}${skill.source_relative_path ? `/${skill.source_relative_path}` : ''}`
@@ -427,6 +517,9 @@ function getSkillBadges(skill: Skill) {
     if (!badges.includes(tag)) {
       badges.push(tag)
     }
+  }
+  if (skill.independent_copy && !badges.includes('独立副本')) {
+    badges.push('独立副本')
   }
   return badges
 }

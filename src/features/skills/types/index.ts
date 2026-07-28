@@ -9,13 +9,16 @@ export interface Skill {
   source_root?: string
   source_relative_path?: string
   source_health: string
+  health_message?: string
   last_scanned_at?: string
+  last_checked_at?: string
   content_hash?: string
   status: string
   target_path: string
   tags: string[]
   group_id?: string
   sort_index: number
+  independent_copy: boolean
   notes?: string
   created_at: string
   updated_at: string
@@ -35,6 +38,14 @@ export interface SkillScanCandidate {
 export interface SkillScanResult {
   candidates: SkillScanCandidate[]
   warnings: string[]
+  roots: string[]
+  scanned_directories: number
+  complete: boolean
+}
+
+export interface SkillScanScope {
+  mode: 'configured' | 'allProjects' | 'selectedRoots'
+  roots: string[]
 }
 
 export interface SkillPathInspection {
@@ -69,6 +80,7 @@ export interface CreateSkillPayload {
   source_relative_path?: string
   source_health?: string
   last_scanned_at?: string
+  independent_copy?: boolean
 }
 
 export interface UpdateSkillPayload {
@@ -86,4 +98,5 @@ export interface UpdateSkillPayload {
   source_relative_path?: string
   source_health?: string
   last_scanned_at?: string
+  independent_copy?: boolean
 }

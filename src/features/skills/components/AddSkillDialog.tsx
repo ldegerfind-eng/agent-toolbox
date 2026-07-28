@@ -19,7 +19,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { toast } from 'sonner'
 import type { Skill, CreateSkillPayload, SkillPathInspection } from '../types'
-import { inspectSkillPath } from '../services/skillsApi'
+import { getSkillTargetRoots, inspectSkillPath } from '../services/skillsApi'
 
 const schema = z.object({
   name: z.string().min(1, 'Name is required'),
@@ -29,6 +29,7 @@ const schema = z.object({
   source_branch: z.string().optional(),
   central_path: z.string().optional(),
   target_path: z.string().optional(),
+  independent_copy: z.boolean().optional(),
   notes: z.string().optional(),
 })
 
@@ -48,6 +49,8 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
   const [submitting, setSubmitting] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [inspectedSkill, setInspectedSkill] = useState<SkillPathInspection | null>(null)
+  const [targetRoots, setTargetRoots] = useState<string[]>([])
+  const [targetRootsLoading, setTargetRootsLoading] = useState(false)
 
   const form = useForm<FormData>({
     resolver: zodResolver(schema),
@@ -59,9 +62,11 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
       source_branch: editingSkill?.source_branch || 'main',
       central_path: editingSkill?.central_path || '',
       target_path: editingSkill?.target_path || '',
+      independent_copy: editingSkill?.independent_copy || false,
       notes: editingSkill?.notes || '',
     },
   })
+  const sourceType = form.watch('source_type')
 
   const handleSubmit = async (data: FormData) => {
     setSubmitting(true)
@@ -110,6 +115,7 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
       source_branch: editingSkill?.source_branch || 'main',
       central_path: editingSkill?.central_path || '',
       target_path: editingSkill?.target_path || '',
+      independent_copy: editingSkill?.independent_copy || false,
       notes: editingSkill?.notes || '',
     })
     setTags(editingSkill?.tags || [])
@@ -117,6 +123,15 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
     setDragging(false)
     setInspectedSkill(null)
   }, [editingSkill, form, open])
+
+  useEffect(() => {
+    if (!open || sourceType !== 'git') return
+    setTargetRootsLoading(true)
+    void getSkillTargetRoots()
+      .then(setTargetRoots)
+      .catch((error) => toast.error(String(error)))
+      .finally(() => setTargetRootsLoading(false))
+  }, [form, open, sourceType])
 
   useEffect(() => {
     if (!open || editingSkill) return
@@ -153,9 +168,14 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
     }
   }
 
-  const sourceType = form.watch('source_type')
   const sourcePath = getSkillSourcePath(editingSkill, form.watch('central_path'))
   const targetPath = form.watch('target_path')
+  const targetRoot = targetRoots.find((root) => isPathWithin(targetPath, root)) || ''
+
+  const updateGitTargetRoot = (root: string) => {
+    const name = form.getValues('name').trim()
+    form.setValue('target_path', name ? joinPath(root, name) : root, { shouldValidate: true })
+  }
 
   return (
     <Dialog open={open} onOpenChange={onClose}>
@@ -193,13 +213,36 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
           </div>
 
           {sourceType === 'git' && (
-            <div>
-              <Label>{t('skills.git_url')}</Label>
-              <Input {...form.register('source_url')} placeholder="https://github.com/user/skill-repo" />
-            </div>
+            <>
+              <div>
+                <Label>{t('skills.git_url')}</Label>
+                <Input {...form.register('source_url')} placeholder="https://github.com/user/skill-repo" />
+              </div>
+              <div className="space-y-2">
+                <Label>同步目标根目录</Label>
+                <select
+                  aria-label="同步目标根目录"
+                  value={targetRoot}
+                  onChange={(event) => updateGitTargetRoot(event.target.value)}
+                  disabled={targetRootsLoading || targetRoots.length === 0}
+                  className="h-9 w-full rounded-md border border-border bg-bg-base px-3 text-sm text-text-secondary"
+                >
+                  <option value="">{targetRootsLoading ? '正在加载可用目录...' : '选择已配置的 Skill 根目录'}</option>
+                  {targetRoots.map((root) => <option key={root} value={root}>{root}</option>)}
+                </select>
+                {targetRoots.length === 0 && !targetRootsLoading && (
+                  <p className="text-xs text-status-warning">请先在“管理扫描目录”中添加可部署的 Skill 根目录。</p>
+                )}
+              </div>
+              <div>
+                <Label>最终同步路径</Label>
+                <Input {...form.register('target_path')} placeholder="选择目标根目录后自动生成" />
+                <p className="mt-1 text-xs text-text-muted">仅允许已配置 Skill 根目录下的子目录。</p>
+              </div>
+            </>
           )}
 
-          <div>
+          {sourceType !== 'git' && <div>
             <div className="flex items-center justify-between">
               <Label>源路径</Label>
               {!editingSkill && (
@@ -220,11 +263,16 @@ export default function AddSkillDialog({ open, onClose, onSubmit, editingSkill }
               readOnly
               className={dragging ? 'border-brand-primary bg-brand-primary/5 ring-2 ring-brand-primary/30' : undefined}
             />
-          </div>
-          <div>
+          </div>}
+          {sourceType !== 'git' && <div>
             <Label>目标路径</Label>
             <Input value={targetPath || ''} readOnly />
-          </div>
+          </div>}
+
+          <label className="flex items-start gap-2 text-sm text-text-secondary">
+            <input type="checkbox" className="mt-1 h-4 w-4 accent-brand-primary" {...form.register('independent_copy')} />
+            <span>作为独立副本保留同名 Skill</span>
+          </label>
 
           <div>
             <Label>{t('skills.tags')}</Label>
@@ -276,4 +324,14 @@ function getSkillSourcePath(skill: Skill | null | undefined, fallbackPath?: stri
     return `${skill.source_root}${skill.source_relative_path ? `/${skill.source_relative_path}` : ''}`
   }
   return skill?.source_url || skill?.central_path || fallbackPath || ''
+}
+
+function joinPath(root: string, name: string) {
+  return `${root.replace(/[\\/]+$/, '')}\\${name}`
+}
+
+function isPathWithin(path: string | undefined, root: string) {
+  const normalizedPath = (path || '').replace(/\//g, '\\').replace(/[\\]+$/, '').toLowerCase()
+  const normalizedRoot = root.replace(/\//g, '\\').replace(/[\\]+$/, '').toLowerCase()
+  return normalizedPath === normalizedRoot || normalizedPath.startsWith(`${normalizedRoot}\\`)
 }

@@ -21,26 +21,16 @@ export const useSkillsStore = create<SkillsState>((set) => ({
     set({ loading: true, error: null })
     try {
       const skills = await api.getSkillList()
-      set({ skills: normalizeSkills(skills), loading: false })
+      set({ skills, loading: false })
     } catch (e) {
       set({ error: String(e), loading: false })
     }
   },
 
-  addSkill: (skill: Skill) => set((s) => ({ skills: normalizeSkills([skill, ...s.skills]) })),
+  addSkill: (skill: Skill) => set((s) => ({ skills: [skill, ...s.skills] })),
 
   removeSkill: (id: string) => set((s) => ({ skills: s.skills.filter((sk) => sk.id !== id) })),
 
   updateSkillInList: (skill: Skill) =>
-    set((s) => ({ skills: normalizeSkills(s.skills.map((sk) => (sk.id === skill.id ? skill : sk))) })),
+    set((s) => ({ skills: s.skills.map((sk) => (sk.id === skill.id ? skill : sk)) })),
 }))
-
-function normalizeSkills(skills: Skill[]) {
-  const seen = new Set<string>()
-  return skills.filter((skill) => {
-    const key = `${skill.name.toLowerCase()}::${skill.central_path.toLowerCase()}`
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}

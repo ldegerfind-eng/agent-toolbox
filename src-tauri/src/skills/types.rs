@@ -20,7 +20,11 @@ pub struct Skill {
     #[serde(default = "default_source_health")]
     pub source_health: String,
     #[serde(default)]
+    pub health_message: Option<String>,
+    #[serde(default)]
     pub last_scanned_at: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
     pub content_hash: Option<String>,
     pub status: String,
     pub target_path: String,
@@ -29,6 +33,8 @@ pub struct Skill {
     pub group_id: Option<String>,
     #[serde(default)]
     pub sort_index: i32,
+    #[serde(default)]
+    pub independent_copy: bool,
     pub notes: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -48,13 +54,16 @@ impl Default for Skill {
             source_root: None,
             source_relative_path: None,
             source_health: default_source_health(),
+            health_message: None,
             last_scanned_at: None,
+            last_checked_at: None,
             content_hash: None,
             status: "ok".into(),
             target_path: String::new(),
             tags: vec![],
             group_id: None,
             sort_index: 0,
+            independent_copy: false,
             notes: None,
             created_at: now.clone(),
             updated_at: now,
@@ -77,6 +86,7 @@ pub struct CreateSkillPayload {
     pub source_relative_path: Option<String>,
     pub source_health: Option<String>,
     pub last_scanned_at: Option<String>,
+    pub independent_copy: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -95,4 +105,5 @@ pub struct UpdateSkillPayload {
     pub source_relative_path: Option<String>,
     pub source_health: Option<String>,
     pub last_scanned_at: Option<String>,
+    pub independent_copy: Option<bool>,
 }
