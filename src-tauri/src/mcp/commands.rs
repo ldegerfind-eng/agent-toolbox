@@ -9,9 +9,13 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
+    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_MCP_MESSAGE_BYTES: usize = 1_048_576;
 
 #[tauri::command]
 pub async fn get_mcp_list(
@@ -53,10 +57,17 @@ pub async fn delete_mcp(
     store::delete_mcp(&state, &id)
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpTestResult {
     pub ok: bool,
     pub message: String,
+    pub transport: String,
+    pub protocol_version: Option<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+    pub capabilities: Vec<String>,
+    pub latency_ms: u64,
 }
 
 fn ensure_mcp_trusted(mcp: &McpServer) -> Result<(), String> {
@@ -64,6 +75,576 @@ fn ensure_mcp_trusted(mcp: &McpServer) -> Result<(), String> {
         Ok(())
     } else {
         Err("This MCP server is not trusted. Review its command, arguments, environment variables, URL, and headers before enabling connection tests.".into())
+    }
+}
+
+#[derive(Debug)]
+struct McpHandshakeDetails {
+    protocol_version: String,
+    server_name: String,
+    server_version: String,
+    capabilities: Vec<String>,
+    transport: String,
+}
+
+#[derive(Debug)]
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+struct SseReader {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl SseReader {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+        }
+    }
+
+    async fn next_event(&mut self, deadline: Instant) -> Result<Option<SseEvent>, String> {
+        loop {
+            if let Some((index, delimiter_len)) = find_sse_boundary(&self.buffer) {
+                let mut bytes = self
+                    .buffer
+                    .drain(..index + delimiter_len)
+                    .collect::<Vec<_>>();
+                bytes.truncate(index);
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| "MCP SSE stream returned non-UTF-8 data".to_string())?;
+                if let Some(event) = parse_sse_event(&text) {
+                    return Ok(Some(event));
+                }
+                continue;
+            }
+            if self.buffer.len() > MAX_MCP_MESSAGE_BYTES {
+                return Err("MCP SSE event exceeded the 1 MiB safety limit".into());
+            }
+            let chunk = tokio::time::timeout(remaining(deadline)?, self.response.chunk())
+                .await
+                .map_err(|_| "MCP initialize request timed out".to_string())?
+                .map_err(|error| format!("Failed to read MCP SSE stream: {error}"))?;
+            match chunk {
+                Some(chunk) => self.buffer.extend_from_slice(&chunk),
+                None if self.buffer.is_empty() => return Ok(None),
+                None => {
+                    self.buffer.extend_from_slice(b"\n\n");
+                }
+            }
+        }
+    }
+}
+
+fn initialize_request() -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": { "name": "agent-toolbox", "version": env!("CARGO_PKG_VERSION") }
+        }
+    })
+}
+
+fn initialized_notification() -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    })
+}
+
+fn remaining(deadline: Instant) -> Result<Duration, String> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| "MCP initialize request timed out".to_string())
+}
+
+fn find_sse_boundary(bytes: &[u8]) -> Option<(usize, usize)> {
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| (index, 4))
+        .or_else(|| {
+            bytes
+                .windows(2)
+                .position(|window| window == b"\n\n")
+                .map(|index| (index, 2))
+        })
+}
+
+fn parse_sse_event(text: &str) -> Option<SseEvent> {
+    let mut event = None;
+    let mut data = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = line
+            .split_once(':')
+            .map(|(field, value)| (field, value.strip_prefix(' ').unwrap_or(value)))
+            .unwrap_or((line, ""));
+        match field {
+            "event" => event = Some(value.to_string()),
+            "data" => data.push(value),
+            _ => {}
+        }
+    }
+    (!data.is_empty() || event.is_some()).then(|| SseEvent {
+        event,
+        data: data.join("\n"),
+    })
+}
+
+fn parse_initialize_response(
+    response: &Value,
+    transport: &str,
+) -> Result<McpHandshakeDetails, String> {
+    if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || response.get("id") != Some(&Value::from(1))
+    {
+        return Err("Server did not return the matching JSON-RPC initialize response".into());
+    }
+    if let Some(error) = response.get("error") {
+        let code = error.get("code").and_then(Value::as_i64);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Unknown MCP initialization error");
+        return Err(match code {
+            Some(code) => format!("MCP initialize failed ({code}): {message}"),
+            None => format!("MCP initialize failed: {message}"),
+        });
+    }
+    let result = response
+        .get("result")
+        .and_then(Value::as_object)
+        .ok_or("Server did not return an MCP initialize result")?;
+    let protocol_version = result
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .ok_or("Initialize result is missing protocolVersion")?;
+    if !SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(&protocol_version) {
+        return Err(format!(
+            "Server selected unsupported MCP protocol version {protocol_version}"
+        ));
+    }
+    let server_info = result
+        .get("serverInfo")
+        .and_then(Value::as_object)
+        .ok_or("Initialize result is missing serverInfo")?;
+    let server_name = server_info
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or("Initialize result is missing serverInfo.name")?;
+    let server_version = server_info
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+        .ok_or("Initialize result is missing serverInfo.version")?;
+    let mut capabilities = result
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .ok_or("Initialize result is missing capabilities")?
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    capabilities.sort();
+    Ok(McpHandshakeDetails {
+        protocol_version: protocol_version.into(),
+        server_name: server_name.into(),
+        server_version: server_version.into(),
+        capabilities,
+        transport: transport.into(),
+    })
+}
+
+fn configured_headers(
+    config: &Value,
+) -> Result<Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>, String> {
+    let mut headers = Vec::new();
+    if let Some(values) = config.get("headers").and_then(Value::as_object) {
+        for (name, value) in values {
+            let normalized = name.to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "accept" | "content-type" | "mcp-protocol-version" | "mcp-session-id"
+            ) {
+                return Err(format!(
+                    "Header {name} is managed by Agent Toolbox and cannot be overridden"
+                ));
+            }
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|error| format!("Invalid HTTP header name {name}: {error}"))?;
+            let value = value
+                .as_str()
+                .ok_or_else(|| format!("HTTP header {name} must be a string"))?;
+            let value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|error| format!("Invalid HTTP header value for {name}: {error}"))?;
+            headers.push((name, value));
+        }
+    }
+    Ok(headers)
+}
+
+fn apply_configured_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request
+}
+
+async fn read_limited_json_response(
+    mut response: reqwest::Response,
+    deadline: Instant,
+) -> Result<Value, String> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = tokio::time::timeout(remaining(deadline)?, response.chunk())
+            .await
+            .map_err(|_| "MCP initialize request timed out".to_string())?
+            .map_err(|error| format!("Failed to read MCP response: {error}"))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if body.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
+            return Err("MCP response exceeded the 1 MiB safety limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body)
+        .map_err(|error| format!("MCP server returned invalid JSON: {error}"))
+}
+
+async fn read_sse_json_response(
+    reader: &mut SseReader,
+    deadline: Instant,
+) -> Result<Value, String> {
+    while let Some(event) = reader.next_event(deadline).await? {
+        if event.data.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(&event.data)
+            .map_err(|error| format!("MCP SSE event returned invalid JSON: {error}"))?;
+        if value.get("id") == Some(&Value::from(1)) {
+            return Ok(value);
+        }
+    }
+    Err("MCP SSE stream ended before returning the initialize response".into())
+}
+
+async fn finish_http_initialization(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+    details: &McpHandshakeDetails,
+    session_id: Option<&str>,
+    streamable: bool,
+) -> Result<(), String> {
+    let mut request = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    if streamable {
+        request = request.header("MCP-Protocol-Version", &details.protocol_version);
+    }
+    if let Some(session_id) = session_id {
+        request = request.header("MCP-Session-Id", session_id);
+    }
+    let response = apply_configured_headers(request, headers)
+        .body(initialized_notification().to_string())
+        .send()
+        .await
+        .map_err(|error| format!("Failed to send initialized notification: {error}"))?;
+    if response.status() != reqwest::StatusCode::ACCEPTED {
+        return Err(format!(
+            "Server rejected initialized notification with HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
+async fn test_stdio_connection(
+    mcp: &McpServer,
+    timeout: Duration,
+) -> Result<McpHandshakeDetails, String> {
+    let command = mcp.server_config["command"]
+        .as_str()
+        .ok_or("Missing command in server config")?;
+    let args = mcp.server_config["args"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut process = tokio::process::Command::new(command);
+    process.args(args.iter().filter_map(Value::as_str));
+    process
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(env) = mcp.server_config["env"].as_object() {
+        process.envs(
+            env.iter()
+                .filter_map(|(key, value)| value.as_str().map(|value| (key, value))),
+        );
+    }
+    let mut child = process
+        .spawn()
+        .map_err(|error| format!("Failed to start {command}: {error}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("Failed to open MCP standard input")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("Failed to open MCP standard output")?;
+    let deadline = Instant::now() + timeout;
+    let attempt = async {
+        stdin
+            .write_all(format!("{}\n", initialize_request()).as_bytes())
+            .await
+            .map_err(|error| format!("Failed to send MCP initialize request: {error}"))?;
+        stdin.flush().await.map_err(|error| error.to_string())?;
+        let mut lines = BufReader::new(stdout).lines();
+        for _ in 0..64 {
+            let response_line = tokio::time::timeout(remaining(deadline)?, lines.next_line())
+                .await
+                .map_err(|_| "MCP initialize request timed out".to_string())?
+                .map_err(|error| format!("Failed to read MCP response: {error}"))?
+                .ok_or("MCP server exited before responding to initialize")?;
+            if response_line.len() > MAX_MCP_MESSAGE_BYTES {
+                return Err("MCP response exceeded the 1 MiB safety limit".into());
+            }
+            let response: Value = serde_json::from_str(&response_line)
+                .map_err(|error| format!("MCP server returned invalid JSON: {error}"))?;
+            if response.get("id") == Some(&Value::from(1)) {
+                let details = parse_initialize_response(&response, "stdio")?;
+                stdin
+                    .write_all(format!("{}\n", initialized_notification()).as_bytes())
+                    .await
+                    .map_err(|error| format!("Failed to finish MCP initialization: {error}"))?;
+                stdin.flush().await.map_err(|error| error.to_string())?;
+                return Ok(details);
+            }
+        }
+        Err("MCP server sent too many messages before the initialize response".into())
+    }
+    .await;
+    drop(stdin);
+    if tokio::time::timeout(Duration::from_millis(500), child.wait())
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+    attempt
+}
+
+async fn test_streamable_http_connection(
+    mcp: &McpServer,
+    timeout: Duration,
+) -> Result<McpHandshakeDetails, String> {
+    let url = mcp.server_config["url"]
+        .as_str()
+        .ok_or("Missing URL in server config")?;
+    let headers = configured_headers(&mcp.server_config)?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + timeout;
+    let response = apply_configured_headers(
+        client
+            .post(url)
+            .header("Accept", "application/json, text/event-stream")
+            .header(reqwest::header::CONTENT_TYPE, "application/json"),
+        &headers,
+    )
+    .body(initialize_request().to_string())
+    .send()
+    .await
+    .map_err(|error| format!("Connection failed: {error}"))?;
+    let status = response.status();
+    if matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::METHOD_NOT_ALLOWED
+    ) {
+        return test_legacy_sse_connection(mcp, timeout).await;
+    }
+    if !status.is_success() {
+        return Err(format!("MCP initialize endpoint returned HTTP {status}"));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let session_id = response
+        .headers()
+        .get("MCP-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let message = if content_type.contains("application/json") {
+        read_limited_json_response(response, deadline).await?
+    } else if content_type.contains("text/event-stream") {
+        read_sse_json_response(&mut SseReader::new(response), deadline).await?
+    } else {
+        return Err(format!(
+            "Unexpected MCP initialize content type {content_type}"
+        ));
+    };
+    let details = parse_initialize_response(&message, "streamable-http")?;
+    finish_http_initialization(
+        &client,
+        url,
+        &headers,
+        &details,
+        session_id.as_deref(),
+        true,
+    )
+    .await?;
+    if let Some(session_id) = session_id {
+        let request = client
+            .delete(url)
+            .header("MCP-Protocol-Version", &details.protocol_version)
+            .header("MCP-Session-Id", session_id);
+        let _ = apply_configured_headers(request, &headers).send().await;
+    }
+    Ok(details)
+}
+
+fn resolve_legacy_sse_endpoint(base_url: &str, endpoint: &str) -> Result<String, String> {
+    let base = url::Url::parse(base_url).map_err(|error| error.to_string())?;
+    let resolved = base
+        .join(endpoint.trim())
+        .map_err(|error| format!("Invalid legacy SSE message endpoint: {error}"))?;
+    if resolved.scheme() != base.scheme()
+        || resolved.host_str() != base.host_str()
+        || resolved.port_or_known_default() != base.port_or_known_default()
+    {
+        return Err(
+            "Legacy SSE message endpoint must use the same origin as the configured URL".into(),
+        );
+    }
+    Ok(resolved.to_string())
+}
+
+async fn test_legacy_sse_connection(
+    mcp: &McpServer,
+    timeout: Duration,
+) -> Result<McpHandshakeDetails, String> {
+    let url = mcp.server_config["url"]
+        .as_str()
+        .ok_or("Missing URL in server config")?;
+    let headers = configured_headers(&mcp.server_config)?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + timeout;
+    let response = apply_configured_headers(
+        client.get(url).header("Accept", "text/event-stream"),
+        &headers,
+    )
+    .send()
+    .await
+    .map_err(|error| format!("Connection failed: {error}"))?;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !status.is_success() || !content_type.contains("text/event-stream") {
+        return Err(format!(
+            "Legacy SSE endpoint returned HTTP {status} with content type {content_type}"
+        ));
+    }
+    let mut reader = SseReader::new(response);
+    let endpoint = loop {
+        let event = reader
+            .next_event(deadline)
+            .await?
+            .ok_or("Legacy SSE stream ended before providing a message endpoint")?;
+        if event.event.as_deref() == Some("endpoint") {
+            break resolve_legacy_sse_endpoint(url, &event.data)?;
+        }
+    };
+    let response = apply_configured_headers(
+        client
+            .post(&endpoint)
+            .header("Accept", "application/json, text/event-stream")
+            .header(reqwest::header::CONTENT_TYPE, "application/json"),
+        &headers,
+    )
+    .body(initialize_request().to_string())
+    .send()
+    .await
+    .map_err(|error| format!("Failed to send legacy SSE initialize request: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Legacy SSE message endpoint rejected initialize with HTTP {}",
+            response.status()
+        ));
+    }
+    let message = read_sse_json_response(&mut reader, deadline).await?;
+    let details = parse_initialize_response(&message, "legacy-sse")?;
+    finish_http_initialization(&client, &endpoint, &headers, &details, None, false).await?;
+    Ok(details)
+}
+
+async fn test_mcp_connection_inner(mcp: &McpServer) -> McpTestResult {
+    let started = Instant::now();
+    let timeout = Duration::from_millis(mcp.timeout.unwrap_or(30_000) as u64);
+    let attempt = match mcp.server_type.as_str() {
+        "stdio" => test_stdio_connection(mcp, timeout).await,
+        "http" => test_streamable_http_connection(mcp, timeout).await,
+        "sse" => test_legacy_sse_connection(mcp, timeout).await,
+        _ => Err("Unsupported MCP transport".into()),
+    };
+    let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    match attempt {
+        Ok(details) => McpTestResult {
+            ok: true,
+            message: format!(
+                "Connected to {} {} using MCP {}",
+                details.server_name, details.server_version, details.protocol_version
+            ),
+            transport: details.transport,
+            protocol_version: Some(details.protocol_version),
+            server_name: Some(details.server_name),
+            server_version: Some(details.server_version),
+            capabilities: details.capabilities,
+            latency_ms,
+        },
+        Err(message) => McpTestResult {
+            ok: false,
+            message,
+            transport: mcp.server_type.clone(),
+            protocol_version: None,
+            server_name: None,
+            server_version: None,
+            capabilities: Vec::new(),
+            latency_ms,
+        },
     }
 }
 
@@ -75,167 +656,7 @@ pub async fn test_mcp_connection(
     let mcp = store::load_mcp(&state, &id)?.ok_or_else(|| "MCP server not found".to_string())?;
     validate_mcp(&mcp.server_type, &mcp.server_config, mcp.timeout)?;
     ensure_mcp_trusted(&mcp)?;
-    let timeout = std::time::Duration::from_millis(mcp.timeout.unwrap_or(30_000) as u64);
-
-    match mcp.server_type.as_str() {
-        "stdio" => {
-            let command = mcp.server_config["command"]
-                .as_str()
-                .ok_or("Missing command in server config")?;
-            let args = mcp.server_config["args"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            let mut process = tokio::process::Command::new(command);
-            process.args(args.iter().filter_map(serde_json::Value::as_str));
-            process
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            if let Some(env) = mcp.server_config["env"].as_object() {
-                process.envs(
-                    env.iter()
-                        .filter_map(|(key, value)| value.as_str().map(|value| (key, value))),
-                );
-            }
-            let mut child = process
-                .spawn()
-                .map_err(|error| format!("Failed to start {command}: {error}"))?;
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or("Failed to open MCP standard input")?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or("Failed to open MCP standard output")?;
-            let request = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": { "name": "agent-toolbox", "version": env!("CARGO_PKG_VERSION") }
-                }
-            });
-            stdin
-                .write_all(format!("{request}\n").as_bytes())
-                .await
-                .map_err(|error| format!("Failed to send MCP initialize request: {error}"))?;
-            stdin.flush().await.map_err(|error| error.to_string())?;
-            let mut lines = BufReader::new(stdout).lines();
-            let response_line = tokio::time::timeout(timeout, lines.next_line())
-                .await
-                .map_err(|_| "MCP initialize request timed out".to_string())?
-                .map_err(|error| format!("Failed to read MCP response: {error}"))?
-                .ok_or("MCP server exited before responding to initialize")?;
-            let response: Value = serde_json::from_str(&response_line)
-                .map_err(|error| format!("MCP server returned invalid JSON: {error}"))?;
-            if response.get("id") != Some(&Value::from(1)) || response.get("result").is_none() {
-                return Ok(McpTestResult {
-                    ok: false,
-                    message: "Server did not return a valid MCP initialize result".into(),
-                });
-            }
-            stdin
-                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
-                .await
-                .map_err(|error| format!("Failed to finish MCP initialization: {error}"))?;
-            stdin.flush().await.map_err(|error| error.to_string())?;
-            let _ = child.kill().await;
-            Ok(McpTestResult {
-                ok: true,
-                message: "MCP initialize handshake succeeded".into(),
-            })
-        }
-        "http" => {
-            let url = mcp.server_config["url"]
-                .as_str()
-                .ok_or("Missing URL in server config")?;
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut request = client
-                .post(url)
-                .header("Accept", "application/json, text/event-stream")
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "capabilities": {},
-                        "clientInfo": { "name": "agent-toolbox", "version": env!("CARGO_PKG_VERSION") }
-                    }
-                }).to_string());
-            if let Some(headers) = mcp.server_config["headers"].as_object() {
-                for (name, value) in headers {
-                    request = request.header(name, value.as_str().unwrap_or_default());
-                }
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| format!("Connection failed: {error}"))?;
-            let status = response.status();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let transport_ok = content_type.contains("application/json")
-                || content_type.contains("text/event-stream");
-            Ok(McpTestResult {
-                ok: status.is_success() && transport_ok,
-                message: if status.is_success() && transport_ok {
-                    format!("MCP initialize endpoint responded with HTTP {status}")
-                } else {
-                    format!("Unexpected MCP response: HTTP {status}, content type {content_type}")
-                },
-            })
-        }
-        "sse" => {
-            let url = mcp.server_config["url"]
-                .as_str()
-                .ok_or("Missing URL in server config")?;
-            let client = reqwest::Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|error| error.to_string())?;
-            let mut request = client.get(url).header("Accept", "text/event-stream");
-            if let Some(headers) = mcp.server_config["headers"].as_object() {
-                for (name, value) in headers {
-                    request = request.header(name, value.as_str().unwrap_or_default());
-                }
-            }
-            let response = request
-                .send()
-                .await
-                .map_err(|error| format!("Connection failed: {error}"))?;
-            let status = response.status();
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let ok = status.is_success() && content_type.contains("text/event-stream");
-            Ok(McpTestResult {
-                ok,
-                message: if ok {
-                    "SSE transport is available".into()
-                } else {
-                    format!("Unexpected SSE response: HTTP {status}, content type {content_type}")
-                },
-            })
-        }
-        _ => unreachable!(),
-    }
+    Ok(test_mcp_connection_inner(&mcp).await)
 }
 
 #[tauri::command]
@@ -890,13 +1311,99 @@ mod tests {
     use super::{
         detect_mcps_from_paths, detect_mcps_from_roots, detect_mcps_from_roots_controlled,
         ensure_mcp_trusted, import_mcp_payloads_transactional, load_mcp_scan_preferences,
-        redact_server_secrets, save_mcp_scan_preferences_inner, McpScanPreferences,
+        parse_initialize_response, redact_server_secrets, save_mcp_scan_preferences_inner,
+        test_mcp_connection_inner, McpScanPreferences,
     };
     use crate::db::SqliteDbState;
     use crate::mcp::{
         store,
         types::{CreateMcpPayload, McpServer},
     };
+    use std::future::Future;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    fn run_async<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "HTTP client closed before sending headers");
+            bytes.extend_from_slice(&chunk[..read]);
+            if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break index + 4;
+            }
+        };
+        let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while bytes.len() < header_end + content_length {
+            let read = stream.read(&mut chunk).unwrap();
+            assert!(read > 0, "HTTP client closed before sending its body");
+            bytes.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    fn write_http_response(
+        stream: &mut TcpStream,
+        status: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        response.push_str("\r\n");
+        response.push_str(body);
+        stream.write_all(response.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn initialize_result_with_protocol(server_name: &str, protocol_version: &str) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": protocol_version,
+                "capabilities": {
+                    "resources": { "subscribe": true },
+                    "tools": { "listChanged": true }
+                },
+                "serverInfo": {
+                    "name": server_name,
+                    "version": "1.2.3"
+                }
+            }
+        })
+        .to_string()
+    }
+
+    fn initialize_result(server_name: &str) -> String {
+        initialize_result_with_protocol(server_name, "2025-11-25")
+    }
 
     #[test]
     fn export_redacts_environment_and_headers() {
@@ -932,6 +1439,175 @@ mod tests {
         assert!(ensure_mcp_trusted(&mcp).is_err());
         mcp.trusted = true;
         assert!(ensure_mcp_trusted(&mcp).is_ok());
+    }
+
+    #[test]
+    fn initialize_results_require_supported_versions_and_server_identity() {
+        let valid = serde_json::from_str(&initialize_result("local-test")).unwrap();
+        let details = parse_initialize_response(&valid, "stdio").unwrap();
+        assert_eq!(details.protocol_version, "2025-11-25");
+        assert_eq!(details.server_name, "local-test");
+        assert_eq!(details.capabilities, vec!["resources", "tools"]);
+
+        let unsupported = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": "2099-01-01",
+                "capabilities": {},
+                "serverInfo": { "name": "future", "version": "1" }
+            }
+        });
+        assert!(parse_initialize_response(&unsupported, "http")
+            .unwrap_err()
+            .contains("unsupported MCP protocol version"));
+
+        let error = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32602, "message": "Unsupported protocol version" }
+        });
+        assert!(parse_initialize_response(&error, "http")
+            .unwrap_err()
+            .contains("-32602"));
+    }
+
+    #[test]
+    fn streamable_http_performs_initialize_notification_and_session_cleanup() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut initialize, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut initialize);
+            assert!(request.starts_with("POST /mcp HTTP/1.1"));
+            assert!(request.contains("\"method\":\"initialize\""));
+            write_http_response(
+                &mut initialize,
+                "200 OK",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("MCP-Session-Id", "test-session"),
+                ],
+                &initialize_result("streamable-test"),
+            );
+
+            let (mut initialized, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut initialized);
+            assert!(request.starts_with("POST /mcp HTTP/1.1"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: test-session"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("mcp-protocol-version: 2025-11-25"));
+            assert!(request.contains("\"method\":\"notifications/initialized\""));
+            write_http_response(&mut initialized, "202 Accepted", &[], "");
+
+            let (mut cleanup, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut cleanup);
+            assert!(request.starts_with("DELETE /mcp HTTP/1.1"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: test-session"));
+            write_http_response(&mut cleanup, "200 OK", &[], "");
+        });
+        let mcp = McpServer {
+            server_type: "http".into(),
+            server_config: serde_json::json!({
+                "url": format!("http://{address}/mcp"),
+                "headers": { "Authorization": "Bearer test" }
+            }),
+            timeout: Some(5_000),
+            trusted: true,
+            ..Default::default()
+        };
+
+        let result = run_async(test_mcp_connection_inner(&mcp));
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.transport, "streamable-http");
+        assert_eq!(result.protocol_version.as_deref(), Some("2025-11-25"));
+        assert_eq!(result.server_name.as_deref(), Some("streamable-test"));
+        assert_eq!(result.capabilities, vec!["resources", "tools"]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn legacy_sse_uses_the_advertised_same_origin_message_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut events, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut events);
+            assert!(request.starts_with("GET /sse HTTP/1.1"));
+            events
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages\r\n\r\n",
+                )
+                .unwrap();
+            events.flush().unwrap();
+
+            let (mut initialize, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut initialize);
+            assert!(request.starts_with("POST /messages HTTP/1.1"));
+            assert!(request.contains("\"method\":\"initialize\""));
+            write_http_response(&mut initialize, "202 Accepted", &[], "");
+            events
+                .write_all(
+                    format!(
+                        "event: message\r\ndata: {}\r\n\r\n",
+                        initialize_result_with_protocol("legacy-test", "2024-11-05")
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            events.flush().unwrap();
+
+            let (mut initialized, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut initialized);
+            assert!(request.starts_with("POST /messages HTTP/1.1"));
+            assert!(request.contains("\"method\":\"notifications/initialized\""));
+            write_http_response(&mut initialized, "202 Accepted", &[], "");
+        });
+        let mcp = McpServer {
+            server_type: "sse".into(),
+            server_config: serde_json::json!({
+                "url": format!("http://{address}/sse"),
+                "headers": {}
+            }),
+            timeout: Some(5_000),
+            trusted: true,
+            ..Default::default()
+        };
+
+        let result = run_async(test_mcp_connection_inner(&mcp));
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.transport, "legacy-sse");
+        assert_eq!(result.protocol_version.as_deref(), Some("2024-11-05"));
+        assert_eq!(result.server_name.as_deref(), Some("legacy-test"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Node.js to run a controlled stdio MCP process"]
+    fn live_stdio_mcp_process_completes_initialize_and_shuts_down() {
+        let script = r#"const rl=require('readline').createInterface({input:process.stdin});rl.on('line',(line)=>{const message=JSON.parse(line);if(message.method==='initialize'){console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{protocolVersion:'2025-11-25',capabilities:{tools:{}},serverInfo:{name:'stdio-test',version:'1.0.0'}}}));}else if(message.method==='notifications/initialized'){process.exit(0);}});"#;
+        let mcp = McpServer {
+            server_type: "stdio".into(),
+            server_config: serde_json::json!({
+                "command": "node",
+                "args": ["-e", script],
+                "env": {}
+            }),
+            timeout: Some(5_000),
+            trusted: true,
+            ..Default::default()
+        };
+
+        let result = run_async(test_mcp_connection_inner(&mcp));
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.transport, "stdio");
+        assert_eq!(result.server_name.as_deref(), Some("stdio-test"));
+        assert!(result.capabilities.contains(&"tools".into()));
     }
 
     #[test]

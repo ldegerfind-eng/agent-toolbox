@@ -5,6 +5,12 @@ import type { JsonImportPreviewResult } from '@/features/discovery/types'
 export interface McpTestResult {
   ok: boolean
   message: string
+  transport: string
+  protocolVersion?: string
+  serverName?: string
+  serverVersion?: string
+  capabilities: string[]
+  latencyMs: number
 }
 
 export async function getMcpList(): Promise<McpServer[]> {

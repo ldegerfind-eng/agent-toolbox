@@ -49,6 +49,7 @@ export default function McpPage() {
   const [importOpen, setImportOpen] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<McpServer | null>(null)
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [testResults, setTestResults] = useState<Record<string, api.McpTestResult>>({})
   const [scanResult, setScanResult] = useState<McpScanResult | null>(null)
   const [selectedScanKeys, setSelectedScanKeys] = useState<string[]>([])
   const [scanSubmitting, setScanSubmitting] = useState(false)
@@ -100,6 +101,7 @@ export default function McpPage() {
     setTestingId(mcp.id)
     try {
       const result = await api.testMcpConnection(mcp.id)
+      setTestResults((results) => ({ ...results, [mcp.id]: result }))
       if (result.ok) toast.success(result.message)
       else toast.error(result.message)
     } catch (error) {
@@ -226,6 +228,7 @@ export default function McpPage() {
           <div className="space-y-2">
             {filtered.map((mcp) => {
               const Icon = TYPE_ICONS[mcp.server_type] || Terminal
+              const testResult = testResults[mcp.id]
               return (
                 <div key={mcp.id} className="flex items-center justify-between rounded-lg border border-border p-4">
                   <div className="flex items-center gap-4">
@@ -235,6 +238,22 @@ export default function McpPage() {
                     <div>
                       <p className="font-medium text-text-primary">{mcp.name}</p>
                       <p className="text-sm text-text-muted">{mcp.description || `${mcp.server_type}://`}</p>
+                      {testResult && (
+                        <div className={`mt-2 text-xs ${testResult.ok ? 'text-status-success' : 'text-status-error'}`}>
+                          <p>{testResult.message}</p>
+                          <div className="mt-1 flex flex-wrap items-center gap-1 text-text-muted">
+                            <span>{testResult.transport}</span>
+                            {testResult.protocolVersion && <span>· MCP {testResult.protocolVersion}</span>}
+                            {testResult.serverName && (
+                              <span>· {testResult.serverName}{testResult.serverVersion ? ` ${testResult.serverVersion}` : ''}</span>
+                            )}
+                            <span>· {testResult.latencyMs} ms</span>
+                            {testResult.capabilities.map((capability) => (
+                              <Badge key={capability} variant="outline" className="text-[10px]">{capability}</Badge>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                     <div className="flex gap-1">
                       <Badge variant="outline">{t(`mcp.${mcp.server_type}` as any)}</Badge>
