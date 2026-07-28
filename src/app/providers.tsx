@@ -9,6 +9,7 @@ import { useThemeStore } from '@/stores/themeStore'
 import { useToolsStore } from '@/features/tools/stores/toolsStore'
 import { useSkillsStore } from '@/features/skills/stores/skillsStore'
 import { useMcpStore } from '@/features/mcp/stores/mcpsStore'
+import { useArtifactsStore } from '@/features/artifacts/stores/artifactsStore'
 import { detectTools, getToolPreferences } from '@/features/tools/services/toolsApi'
 import i18n from '@/i18n'
 import { router } from './routes'
@@ -37,6 +38,7 @@ export function AppInitializer() {
         useToolsStore.getState().loadTools(),
         useSkillsStore.getState().loadSkills(),
         useMcpStore.getState().loadMcps(),
+        useArtifactsStore.getState().loadArtifacts(),
       ])
       setReady(true)
       try {

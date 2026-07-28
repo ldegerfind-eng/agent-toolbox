@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Plus, Search, Upload, Download, Pencil, Trash2, Terminal, Globe, Radio, CircleCheck, LoaderCircle, FolderSync, Save, Settings2, X } from 'lucide-react'
+import { Plus, Search, Upload, Download, Pencil, Trash2, Terminal, Globe, Radio, CircleCheck, LoaderCircle, FolderSync, Save, Settings2, X, Send } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -27,7 +27,7 @@ export default function McpPage() {
     ? {
         manage: '管理扫描目录',
         title: 'MCP 扫描目录',
-        description: '扫描会递归查找文件名包含 mcp 的 JSON 配置（以及 Claude Desktop 配置），并提取其中的 mcpServers。每个目录都是独立来源，可按需添加或移除。',
+        description: '扫描会递归查找 MCP JSON 配置、Claude Desktop 配置和 Codex config.toml，并提取 mcpServers 或 mcp_servers。每个目录或配置文件都是独立来源，可按需添加或移除。',
         placeholder: 'C:\\Users\\you\\.cursor',
         remove: '移除目录',
         add: '添加目录',
@@ -36,7 +36,7 @@ export default function McpPage() {
     : {
         manage: 'Manage scan directories',
         title: 'MCP scan directories',
-        description: 'Scanning recursively finds MCP-named JSON files (plus the Claude Desktop config) and extracts their mcpServers entries. Add or remove sources as needed.',
+        description: 'Scanning recursively finds MCP JSON files, the Claude Desktop config, and Codex config.toml, then extracts mcpServers or mcp_servers entries. Add or remove directories and configuration files as needed.',
         placeholder: 'C:\\Users\\you\\.cursor',
         remove: 'Remove directory',
         add: 'Add directory',
@@ -50,6 +50,10 @@ export default function McpPage() {
   const [deleteTarget, setDeleteTarget] = useState<McpServer | null>(null)
   const [testingId, setTestingId] = useState<string | null>(null)
   const [testResults, setTestResults] = useState<Record<string, api.McpTestResult>>({})
+  const [deploymentTarget, setDeploymentTarget] = useState<McpServer | null>(null)
+  const [deploymentClient, setDeploymentClient] = useState<api.McpClientTarget>('codex')
+  const [deploymentPreview, setDeploymentPreview] = useState<api.McpClientDeploymentPreview | null>(null)
+  const [deploymentLoading, setDeploymentLoading] = useState(false)
   const [scanResult, setScanResult] = useState<McpScanResult | null>(null)
   const [selectedScanKeys, setSelectedScanKeys] = useState<string[]>([])
   const [scanSubmitting, setScanSubmitting] = useState(false)
@@ -108,6 +112,46 @@ export default function McpPage() {
       toast.error(`Connection test failed: ${error}`)
     } finally {
       setTestingId(null)
+    }
+  }
+
+  const openDeployment = (mcp: McpServer) => {
+    setDeploymentTarget(mcp)
+    setDeploymentClient('codex')
+    setDeploymentPreview(null)
+  }
+
+  const previewDeployment = async (client: api.McpClientTarget) => {
+    if (!deploymentTarget) return
+    setDeploymentClient(client)
+    setDeploymentPreview(null)
+    setDeploymentLoading(true)
+    try {
+      setDeploymentPreview(await api.previewMcpClientDeployment(deploymentTarget.id, client))
+    } catch (error) {
+      toast.error(String(error))
+    } finally {
+      setDeploymentLoading(false)
+    }
+  }
+
+  const confirmDeployment = async () => {
+    if (!deploymentTarget || !deploymentPreview) return
+    setDeploymentLoading(true)
+    try {
+      const result = await api.deployMcpToClient(
+        deploymentTarget.id,
+        deploymentClient,
+        deploymentPreview.stateHash,
+      )
+      toast.success(result.message)
+      setDeploymentTarget(null)
+      setDeploymentPreview(null)
+    } catch (error) {
+      setDeploymentPreview(null)
+      toast.error(String(error))
+    } finally {
+      setDeploymentLoading(false)
     }
   }
 
@@ -262,6 +306,17 @@ export default function McpPage() {
                     </div>
                   </div>
                   <div className="flex gap-1">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      title={!mcp.trusted
+                        ? (i18n.language.toLowerCase().startsWith('zh') ? '请先审查并信任此 MCP' : 'Review and trust this MCP first')
+                        : (i18n.language.toLowerCase().startsWith('zh') ? '部署到客户端' : 'Deploy to client')}
+                      onClick={() => openDeployment(mcp)}
+                      disabled={!mcp.trusted}
+                    >
+                      <Send className="h-4 w-4" />
+                    </Button>
                     <Button variant="ghost" size="icon" title={!mcp.trusted ? (i18n.language.toLowerCase().startsWith('zh') ? '请先编辑并信任此 MCP' : 'Review and trust this MCP first') : t('mcp.test_connection')} onClick={() => handleTest(mcp)} disabled={!mcp.trusted || testingId === mcp.id}>
                       {testingId === mcp.id ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CircleCheck className="h-4 w-4" />}
                     </Button>
@@ -294,6 +349,111 @@ export default function McpPage() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setScanRootsOpen(false)} disabled={scanRootsLoading}>{t('common.cancel')}</Button>
             <Button onClick={saveScanRoots} disabled={scanRootsLoading}><Save className="mr-1 h-4 w-4" />{t('common.save')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog
+        open={deploymentTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !deploymentLoading) {
+            setDeploymentTarget(null)
+            setDeploymentPreview(null)
+          }
+        }}
+      >
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>
+              {i18n.language.toLowerCase().startsWith('zh')
+                ? `部署 ${deploymentTarget?.name ?? ''}`
+                : `Deploy ${deploymentTarget?.name ?? ''}`}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <p className="text-sm text-text-secondary">
+              {i18n.language.toLowerCase().startsWith('zh')
+                ? '先选择客户端并检查脱敏预览。确认后只会更新这个 MCP 的配置项；已有配置会自动备份。'
+                : 'Choose a client and review the redacted preview. Confirmation updates only this MCP entry and backs up an existing configuration.'}
+            </p>
+            <div className="flex gap-2">
+              <Button
+                variant={deploymentClient === 'codex' ? 'default' : 'outline'}
+                onClick={() => void previewDeployment('codex')}
+                disabled={deploymentLoading}
+              >
+                {deploymentLoading && deploymentClient === 'codex' && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}
+                {i18n.language.toLowerCase().startsWith('zh') ? '预览 Codex' : 'Preview Codex'}
+              </Button>
+              <Button
+                variant={deploymentClient === 'claudeDesktop' ? 'default' : 'outline'}
+                onClick={() => void previewDeployment('claudeDesktop')}
+                disabled={deploymentLoading}
+              >
+                {deploymentLoading && deploymentClient === 'claudeDesktop' && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}
+                {i18n.language.toLowerCase().startsWith('zh') ? '预览 Claude Desktop' : 'Preview Claude Desktop'}
+              </Button>
+            </div>
+            {deploymentPreview && (
+              <div className="space-y-3">
+                <div className="rounded-md border border-border bg-bg-hover p-3 text-sm">
+                  <p className="break-all font-mono text-xs text-text-secondary">{deploymentPreview.path}</p>
+                  <div className="mt-2 flex items-center gap-2">
+                    <Badge variant="outline">{deploymentPreview.client === 'codex' ? 'Codex' : 'Claude Desktop'}</Badge>
+                    <Badge variant="outline">
+                      {deploymentPreview.action === 'add'
+                        ? (i18n.language.toLowerCase().startsWith('zh') ? '新增' : 'Add')
+                        : deploymentPreview.action === 'replace'
+                          ? (i18n.language.toLowerCase().startsWith('zh') ? '替换' : 'Replace')
+                          : (i18n.language.toLowerCase().startsWith('zh') ? '无变化' : 'Unchanged')}
+                    </Badge>
+                  </div>
+                </div>
+                {deploymentPreview.warnings.map((warning) => (
+                  <p key={warning} className="rounded-md border border-status-warning/30 bg-status-warning/10 px-3 py-2 text-xs text-status-warning">
+                    {warning}
+                  </p>
+                ))}
+                <div className="grid gap-3 md:grid-cols-2">
+                  <div>
+                    <p className="mb-1 text-xs font-medium text-text-secondary">
+                      {i18n.language.toLowerCase().startsWith('zh') ? '部署前' : 'Before'}
+                    </p>
+                    <pre className="max-h-64 overflow-auto rounded-md border border-border bg-bg-hover p-3 text-xs text-text-secondary">
+                      {deploymentPreview.before === undefined
+                        ? (i18n.language.toLowerCase().startsWith('zh') ? '尚未配置' : 'Not configured')
+                        : JSON.stringify(deploymentPreview.before, null, 2)}
+                    </pre>
+                  </div>
+                  <div>
+                    <p className="mb-1 text-xs font-medium text-text-secondary">
+                      {i18n.language.toLowerCase().startsWith('zh') ? '部署后' : 'After'}
+                    </p>
+                    <pre className="max-h-64 overflow-auto rounded-md border border-border bg-bg-hover p-3 text-xs text-text-secondary">
+                      {JSON.stringify(deploymentPreview.after, null, 2)}
+                    </pre>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setDeploymentTarget(null)
+                setDeploymentPreview(null)
+              }}
+              disabled={deploymentLoading}
+            >
+              {t('common.cancel')}
+            </Button>
+            <Button
+              onClick={() => void confirmDeployment()}
+              disabled={!deploymentPreview || deploymentPreview.action === 'unchanged' || deploymentLoading}
+            >
+              {deploymentLoading && <LoaderCircle className="mr-2 h-4 w-4 animate-spin" />}
+              {i18n.language.toLowerCase().startsWith('zh') ? '确认部署' : 'Confirm deployment'}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

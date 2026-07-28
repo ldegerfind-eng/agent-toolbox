@@ -16,6 +16,7 @@ const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_MCP_MESSAGE_BYTES: usize = 1_048_576;
+const MCP_SCAN_DEFAULTS_VERSION: u32 = 1;
 
 #[tauri::command]
 pub async fn get_mcp_list(
@@ -74,7 +75,7 @@ fn ensure_mcp_trusted(mcp: &McpServer) -> Result<(), String> {
     if mcp.trusted {
         Ok(())
     } else {
-        Err("This MCP server is not trusted. Review its command, arguments, environment variables, URL, and headers before enabling connection tests.".into())
+        Err("This MCP server is not trusted. Review its command, arguments, environment variables, URL, and headers before testing or deploying it.".into())
     }
 }
 
@@ -660,6 +661,31 @@ pub async fn test_mcp_connection(
 }
 
 #[tauri::command]
+pub async fn preview_mcp_client_deployment(
+    state: tauri::State<'_, SqliteDbState>,
+    id: String,
+    client: String,
+) -> Result<super::deployment::McpClientDeploymentPreview, String> {
+    let mcp = store::load_mcp(&state, &id)?.ok_or_else(|| "MCP server not found".to_string())?;
+    validate_mcp(&mcp.server_type, &mcp.server_config, mcp.timeout)?;
+    ensure_mcp_trusted(&mcp)?;
+    super::deployment::preview(&mcp, &client)
+}
+
+#[tauri::command]
+pub async fn deploy_mcp_to_client(
+    state: tauri::State<'_, SqliteDbState>,
+    id: String,
+    client: String,
+    expected_state_hash: String,
+) -> Result<super::deployment::McpClientDeploymentResult, String> {
+    let mcp = store::load_mcp(&state, &id)?.ok_or_else(|| "MCP server not found".to_string())?;
+    validate_mcp(&mcp.server_type, &mcp.server_config, mcp.timeout)?;
+    ensure_mcp_trusted(&mcp)?;
+    super::deployment::deploy(&mcp, &client, &expected_state_hash)
+}
+
+#[tauri::command]
 pub async fn preview_mcp_import(
     state: tauri::State<'_, SqliteDbState>,
     json: String,
@@ -822,6 +848,8 @@ struct DetectedMcp {
 pub struct McpScanPreferences {
     #[serde(default)]
     pub roots: Vec<String>,
+    #[serde(default)]
+    pub defaults_version: u32,
 }
 
 fn clean_string_vec(values: Vec<String>) -> Vec<String> {
@@ -846,9 +874,18 @@ fn expand_home(path: &str) -> String {
 fn load_mcp_scan_preferences(state: &SqliteDbState) -> Result<McpScanPreferences, String> {
     let conn = state.conn.lock().map_err(|error| error.to_string())?;
     let row = helpers::db_get(&conn, DbTable::Settings, "mcp_scan_preferences")?;
-    Ok(row
+    let preferences: McpScanPreferences = row
         .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default())
+        .unwrap_or_default();
+    drop(conn);
+    if preferences.defaults_version < MCP_SCAN_DEFAULTS_VERSION {
+        save_mcp_scan_preferences_inner(
+            state,
+            migrate_mcp_scan_preferences(preferences, codex_mcp_config_path()),
+        )
+    } else {
+        Ok(preferences)
+    }
 }
 
 fn save_mcp_scan_preferences_inner(
@@ -857,11 +894,42 @@ fn save_mcp_scan_preferences_inner(
 ) -> Result<McpScanPreferences, String> {
     let preferences = McpScanPreferences {
         roots: clean_string_vec(preferences.roots),
+        defaults_version: preferences.defaults_version.max(MCP_SCAN_DEFAULTS_VERSION),
     };
     let conn = state.conn.lock().map_err(|error| error.to_string())?;
     let value = serde_json::to_value(&preferences).map_err(|error| error.to_string())?;
     helpers::db_put(&conn, DbTable::Settings, "mcp_scan_preferences", &value)?;
     Ok(preferences)
+}
+
+fn codex_mcp_config_path() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|home| PathBuf::from(home).join(".codex").join("config.toml"))
+}
+
+fn migrate_mcp_scan_preferences(
+    mut preferences: McpScanPreferences,
+    codex_config: Option<PathBuf>,
+) -> McpScanPreferences {
+    if preferences.defaults_version >= MCP_SCAN_DEFAULTS_VERSION {
+        return preferences;
+    }
+    if !preferences.roots.is_empty() {
+        if let Some(codex_config) = codex_config {
+            let codex_config = codex_config.to_string_lossy().to_string();
+            if !preferences
+                .roots
+                .iter()
+                .any(|root| root.eq_ignore_ascii_case(&codex_config))
+            {
+                preferences.roots.push(codex_config);
+            }
+        }
+    }
+    preferences.defaults_version = MCP_SCAN_DEFAULTS_VERSION;
+    preferences
 }
 
 fn default_mcp_roots(state: &SqliteDbState) -> Vec<PathBuf> {
@@ -883,6 +951,7 @@ fn default_mcp_roots(state: &SqliteDbState) -> Vec<PathBuf> {
         roots.push(home.join(".cursor"));
         roots.push(home.join(".codeium").join("windsurf"));
         roots.push(home.join(".cline"));
+        roots.push(home.join(".codex").join("config.toml"));
     }
     roots
 }
@@ -908,6 +977,16 @@ fn is_mcp_config_json(path: &Path) -> bool {
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
         && (file_name.contains("mcp") || file_name == "claude_desktop_config.json")
+}
+
+fn is_mcp_config_toml(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("config.toml"))
+}
+
+fn is_mcp_config_file(path: &Path) -> bool {
+    is_mcp_config_json(path) || is_mcp_config_toml(path)
 }
 
 fn should_skip_scan_directory(name: &str) -> bool {
@@ -943,11 +1022,7 @@ fn collect_mcp_config_files(
         return;
     }
     if root.is_file() {
-        if root
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
-        {
+        if is_mcp_config_file(root) {
             files.push(root.to_path_buf());
         }
         return;
@@ -997,7 +1072,7 @@ fn collect_mcp_config_files(
                 cancelled,
                 progress,
             );
-        } else if is_mcp_config_json(&path) {
+        } else if is_mcp_config_file(&path) {
             files.push(path);
         }
     }
@@ -1099,7 +1174,14 @@ pub async fn save_mcp_scan_roots(
     state: tauri::State<'_, SqliteDbState>,
     roots: Vec<String>,
 ) -> Result<Vec<String>, String> {
-    Ok(save_mcp_scan_preferences_inner(&state, McpScanPreferences { roots })?.roots)
+    Ok(save_mcp_scan_preferences_inner(
+        &state,
+        McpScanPreferences {
+            roots,
+            defaults_version: MCP_SCAN_DEFAULTS_VERSION,
+        },
+    )?
+    .roots)
 }
 
 #[tauri::command]
@@ -1217,18 +1299,18 @@ fn detect_mcps_from_paths(paths: Vec<PathBuf>) -> (Vec<DetectedMcp>, Vec<String>
         if content.trim().is_empty() {
             continue;
         }
-        let value = match serde_json::from_str::<Value>(&content) {
-            Ok(value) => value,
+        let servers = match parse_mcp_servers(&path, &content) {
+            Ok(servers) => servers,
             Err(error) => {
-                warnings.push(format!("Invalid JSON in {}: {error}", path.display()));
+                warnings.push(error);
                 continue;
             }
         };
-        let Some(servers) = value.get("mcpServers").and_then(Value::as_object) else {
-            continue;
-        };
         for (name, config) in servers {
-            if let Some(payload) = payload_from_mcp_config(name, config, &path) {
+            if config.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            if let Some(payload) = payload_from_mcp_config(&name, &config, &path) {
                 let server_type = payload.server_type.as_deref().unwrap_or("stdio");
                 let preview = if server_type == "stdio" {
                     config
@@ -1258,6 +1340,43 @@ fn detect_mcps_from_paths(paths: Vec<PathBuf>) -> (Vec<DetectedMcp>, Vec<String>
         }
     }
     (detected, warnings)
+}
+
+fn parse_mcp_servers(path: &Path, content: &str) -> Result<Vec<(String, Value)>, String> {
+    if is_mcp_config_toml(path) {
+        let value = toml::from_str::<toml::Value>(content)
+            .map_err(|error| format!("Invalid TOML in {}: {error}", path.display()))?;
+        let Some(servers) = value.get("mcp_servers").and_then(toml::Value::as_table) else {
+            return Ok(Vec::new());
+        };
+        return servers
+            .iter()
+            .map(|(name, config)| {
+                let mut config = serde_json::to_value(config).map_err(|error| error.to_string())?;
+                if let Some(object) = config.as_object_mut() {
+                    if !object.contains_key("headers") {
+                        if let Some(headers) = object.get("http_headers").cloned() {
+                            object.insert("headers".into(), headers);
+                        }
+                    }
+                }
+                Ok((name.clone(), config))
+            })
+            .collect();
+    }
+
+    let value = serde_json::from_str::<Value>(content)
+        .map_err(|error| format!("Invalid JSON in {}: {error}", path.display()))?;
+    Ok(value
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|servers| {
+            servers
+                .iter()
+                .map(|(name, config)| (name.clone(), config.clone()))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn payload_from_mcp_config(
@@ -1311,8 +1430,9 @@ mod tests {
     use super::{
         detect_mcps_from_paths, detect_mcps_from_roots, detect_mcps_from_roots_controlled,
         ensure_mcp_trusted, import_mcp_payloads_transactional, load_mcp_scan_preferences,
-        parse_initialize_response, redact_server_secrets, save_mcp_scan_preferences_inner,
-        test_mcp_connection_inner, McpScanPreferences,
+        migrate_mcp_scan_preferences, parse_initialize_response, redact_server_secrets,
+        save_mcp_scan_preferences_inner, test_mcp_connection_inner, McpScanPreferences,
+        MCP_SCAN_DEFAULTS_VERSION,
     };
     use crate::db::SqliteDbState;
     use crate::mcp::{
@@ -1668,6 +1788,80 @@ mod tests {
     }
 
     #[test]
+    fn scanning_codex_toml_discovers_enabled_stdio_and_http_servers() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-codex-mcp-scan-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("config.toml");
+        std::fs::write(
+            &config,
+            r#"
+[mcp_servers.filesystem]
+command = "node"
+args = ["server.js"]
+env = { API_TOKEN = "secret" }
+
+[mcp_servers.remote]
+url = "https://example.com/mcp"
+http_headers = { Authorization = "Bearer secret" }
+
+[mcp_servers.disabled]
+command = "disabled"
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        let (detected, warnings) = detect_mcps_from_paths(vec![config]);
+        assert!(warnings.is_empty());
+        assert_eq!(detected.len(), 2);
+        let stdio = detected
+            .iter()
+            .find(|candidate| candidate.payload.name == "filesystem")
+            .unwrap();
+        assert_eq!(stdio.payload.server_type.as_deref(), Some("stdio"));
+        assert_eq!(
+            stdio.payload.server_config.as_ref().unwrap()["env"]["API_TOKEN"],
+            "secret"
+        );
+        let http = detected
+            .iter()
+            .find(|candidate| candidate.payload.name == "remote")
+            .unwrap();
+        assert_eq!(http.payload.server_type.as_deref(), Some("http"));
+        assert_eq!(
+            http.payload.server_config.as_ref().unwrap()["headers"]["Authorization"],
+            "Bearer secret"
+        );
+        assert!(detected
+            .iter()
+            .all(|candidate| candidate.payload.name != "disabled"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn invalid_codex_toml_is_reported_as_toml() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-invalid-codex-mcp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = root.join("config.toml");
+        std::fs::write(&config, "[mcp_servers.invalid\n").unwrap();
+
+        let (detected, warnings) = detect_mcps_from_paths(vec![config.clone()]);
+        assert!(detected.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Invalid TOML"));
+        assert!(warnings[0].contains(&config.to_string_lossy().to_string()));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn mcp_scan_honors_cancellation_before_traversal() {
         let root = std::env::temp_dir();
         let (detected, _, cancelled) =
@@ -1694,10 +1888,12 @@ mod tests {
                     "c:\\mcp".into(),
                     "~/custom-mcp".into(),
                 ],
+                defaults_version: MCP_SCAN_DEFAULTS_VERSION,
             },
         )
         .unwrap();
         assert_eq!(saved.roots, vec!["C:\\MCP", "~/custom-mcp"]);
+        assert_eq!(saved.defaults_version, MCP_SCAN_DEFAULTS_VERSION);
         assert_eq!(
             load_mcp_scan_preferences(&state).unwrap().roots,
             saved.roots
@@ -1705,6 +1901,32 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn old_scan_preferences_add_codex_config_once() {
+        let codex = std::env::temp_dir()
+            .join("codex-home")
+            .join(".codex")
+            .join("config.toml");
+        let migrated = migrate_mcp_scan_preferences(
+            McpScanPreferences {
+                roots: vec!["C:\\custom".into()],
+                defaults_version: 0,
+            },
+            Some(codex.clone()),
+        );
+        assert_eq!(migrated.defaults_version, MCP_SCAN_DEFAULTS_VERSION);
+        assert_eq!(
+            migrated
+                .roots
+                .iter()
+                .filter(|root| *root == &codex.to_string_lossy())
+                .count(),
+            1
+        );
+        let migrated_again = migrate_mcp_scan_preferences(migrated, Some(codex));
+        assert_eq!(migrated_again.roots.len(), 2);
     }
 
     #[test]

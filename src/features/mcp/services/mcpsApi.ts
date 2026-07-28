@@ -13,6 +13,27 @@ export interface McpTestResult {
   latencyMs: number
 }
 
+export type McpClientTarget = 'codex' | 'claudeDesktop'
+
+export interface McpClientDeploymentPreview {
+  client: McpClientTarget
+  path: string
+  serverName: string
+  exists: boolean
+  action: 'add' | 'replace' | 'unchanged'
+  before?: unknown
+  after: unknown
+  stateHash: string
+  warnings: string[]
+}
+
+export interface McpClientDeploymentResult {
+  path: string
+  backupPath?: string
+  changed: boolean
+  message: string
+}
+
 export async function getMcpList(): Promise<McpServer[]> {
   return invoke<McpServer[]>('get_mcp_list')
 }
@@ -35,6 +56,25 @@ export async function deleteMcp(id: string): Promise<boolean> {
 
 export async function testMcpConnection(id: string): Promise<McpTestResult> {
   return invoke<McpTestResult>('test_mcp_connection', { id })
+}
+
+export async function previewMcpClientDeployment(
+  id: string,
+  client: McpClientTarget,
+): Promise<McpClientDeploymentPreview> {
+  return invoke<McpClientDeploymentPreview>('preview_mcp_client_deployment', { id, client })
+}
+
+export async function deployMcpToClient(
+  id: string,
+  client: McpClientTarget,
+  expectedStateHash: string,
+): Promise<McpClientDeploymentResult> {
+  return invoke<McpClientDeploymentResult>('deploy_mcp_to_client', {
+    id,
+    client,
+    expectedStateHash,
+  })
 }
 
 export async function previewMcpImport(json: string): Promise<JsonImportPreviewResult> {

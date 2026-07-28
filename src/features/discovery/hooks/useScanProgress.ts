@@ -4,7 +4,7 @@ import { cancelScan } from '../services/scanApi'
 
 export interface ScanProgress {
   scanId: string
-  domain: 'tools' | 'skills' | 'mcp'
+  domain: 'tools' | 'skills' | 'mcp' | 'artifacts'
   scanned: number
   currentPath: string
   phase: string

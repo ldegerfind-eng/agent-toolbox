@@ -1,3 +1,4 @@
+mod artifacts;
 mod db;
 mod imports;
 mod mcp;
@@ -35,6 +36,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            artifacts::commands::get_artifact_preferences,
+            artifacts::commands::save_artifact_preferences,
+            artifacts::commands::get_artifacts,
+            artifacts::commands::scan_artifacts,
+            artifacts::commands::adopt_artifact_candidates,
+            artifacts::commands::remove_artifact,
+            artifacts::commands::refresh_artifact_health,
+            artifacts::commands::reveal_artifact,
+            artifacts::commands::open_artifact,
             settings::commands::get_settings,
             settings::commands::save_settings,
             scan::cancel_scan,
@@ -93,6 +103,8 @@ pub fn run() {
             mcp::commands::update_mcp,
             mcp::commands::delete_mcp,
             mcp::commands::test_mcp_connection,
+            mcp::commands::preview_mcp_client_deployment,
+            mcp::commands::deploy_mcp_to_client,
             mcp::commands::preview_mcp_import,
             mcp::commands::import_mcps,
             mcp::commands::export_mcps,

@@ -7,9 +7,13 @@ import type { McpServer } from '../types'
 const {
   loadMcpsMock,
   testMcpConnectionMock,
+  previewMcpClientDeploymentMock,
+  deployMcpToClientMock,
 } = vi.hoisted(() => ({
   loadMcpsMock: vi.fn(),
   testMcpConnectionMock: vi.fn(),
+  previewMcpClientDeploymentMock: vi.fn(),
+  deployMcpToClientMock: vi.fn(),
 }))
 
 const mcp: McpServer = {
@@ -43,6 +47,8 @@ vi.mock('../stores/mcpsStore', () => ({
 
 vi.mock('../services/mcpsApi', () => ({
   testMcpConnection: testMcpConnectionMock,
+  previewMcpClientDeployment: previewMcpClientDeploymentMock,
+  deployMcpToClient: deployMcpToClientMock,
   getMcpScanRoots: vi.fn(),
   saveMcpScanRoots: vi.fn(),
   scanMcpInventory: vi.fn(),
@@ -96,5 +102,44 @@ describe('McpPage', () => {
     expect(screen.getByText(/42 ms/)).toBeInTheDocument()
     expect(screen.getByText('resources')).toBeInTheDocument()
     expect(screen.getByText('tools')).toBeInTheDocument()
+  })
+
+  it('requires a redacted preview before deploying to a client', async () => {
+    const user = userEvent.setup()
+    previewMcpClientDeploymentMock.mockResolvedValue({
+      client: 'codex',
+      path: 'C:\\Users\\test\\.codex\\config.toml',
+      serverName: 'filesystem',
+      exists: true,
+      action: 'add',
+      after: {
+        command: 'node',
+        args: ['server.js'],
+        env: { API_TOKEN: '__REDACTED__' },
+      },
+      stateHash: 'preview-hash',
+      warnings: ['Secrets are redacted'],
+    })
+    deployMcpToClientMock.mockResolvedValue({
+      path: 'C:\\Users\\test\\.codex\\config.toml',
+      backupPath: 'C:\\Users\\test\\.codex\\config.toml.backup',
+      changed: true,
+      message: 'Deployed filesystem to Codex',
+    })
+    render(<McpPage />)
+
+    await user.click(screen.getByTitle(/部署到客户端|Deploy to client/))
+    expect(screen.getByRole('button', { name: /确认部署|Confirm deployment/ })).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: /预览 Codex|Preview Codex/ }))
+    await waitFor(() => {
+      expect(previewMcpClientDeploymentMock).toHaveBeenCalledWith('mcp-1', 'codex')
+    })
+    expect(screen.getByText(/__REDACTED__/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /确认部署|Confirm deployment/ }))
+    await waitFor(() => {
+      expect(deployMcpToClientMock).toHaveBeenCalledWith('mcp-1', 'codex', 'preview-hash')
+    })
   })
 })
