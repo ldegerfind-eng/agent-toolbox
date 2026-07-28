@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { NavLink } from 'react-router-dom'
-import { Wrench, Package, Plug, Settings, LayoutDashboard, Moon, Sun } from 'lucide-react'
+import { Wrench, Package, Plug, Settings, LayoutDashboard, Moon, Sun, Library } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
@@ -54,6 +54,7 @@ export default function Sidebar() {
           { to: '/tools', icon: Wrench, count: toolsCount },
           { to: '/skills', icon: Package, count: skillsCount },
           { to: '/mcp', icon: Plug, count: mcpsCount },
+          { to: '/artifacts', icon: Library, count: 0 },
         ].map(({ to, icon: Icon, count }) => (
           <NavLink
             key={to}
@@ -66,7 +67,9 @@ export default function Sidebar() {
                   : 'text-text-muted hover:bg-bg-hover hover:text-text-primary',
               )
             }
-            title={t(`sidebar.${to.slice(1)}`)}
+            title={to === '/artifacts'
+              ? (i18n.language.toLowerCase().startsWith('zh') ? 'Agent 产物库' : 'Artifacts')
+              : t(`sidebar.${to.slice(1)}`)}
           >
             <Icon className="h-5 w-5" />
             {count > 0 && (

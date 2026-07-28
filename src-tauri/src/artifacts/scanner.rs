@@ -32,6 +32,12 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
     "dist",
     "node_modules",
     "out",
+    "Program Files",
+    "Program Files (x86)",
+    "ProgramData",
+    "$Recycle.Bin",
+    "System Volume Information",
+    "Windows",
     "target",
     "vendor",
 ];
@@ -88,6 +94,41 @@ fn should_skip_directory(path: &Path) -> bool {
                 .iter()
                 .any(|skipped| name.eq_ignore_ascii_case(skipped))
         })
+}
+
+pub fn is_disallowed_system_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let identity = path_identity(path);
+        let mut protected = ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
+            .into_iter()
+            .filter_map(|key| std::env::var_os(key).map(PathBuf::from))
+            .map(|path| path_identity(&path))
+            .collect::<Vec<_>>();
+        if let Some(system_drive) = std::env::var_os("SystemDrive") {
+            let drive = PathBuf::from(format!(
+                "{}\\",
+                system_drive.to_string_lossy().trim_end_matches(['\\', '/'])
+            ));
+            protected.push(path_identity(&drive.join("$Recycle.Bin")));
+            protected.push(path_identity(&drive.join("System Volume Information")));
+        }
+        protected.into_iter().any(|system| {
+            identity == system
+                || identity.starts_with(&format!(
+                    "{}{}",
+                    system,
+                    if system.contains('\\') { '\\' } else { '/' }
+                ))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(
+            path.to_string_lossy().trim_end_matches('/'),
+            "/bin" | "/boot" | "/dev" | "/etc" | "/proc" | "/sys" | "/usr" | "/var"
+        )
+    }
 }
 
 fn push_warning(
@@ -167,13 +208,10 @@ where
                 continue;
             }
         };
-        let root_metadata = match fs::symlink_metadata(&canonical_root) {
+        match fs::symlink_metadata(&canonical_root) {
             Ok(metadata)
                 if metadata.is_dir()
-                    && !is_directory_link(&canonical_root, metadata.file_type().is_symlink()) =>
-            {
-                metadata
-            }
+                    && !is_directory_link(&canonical_root, metadata.file_type().is_symlink()) => {}
             _ => {
                 push_warning(
                     &mut result.warnings,
@@ -184,8 +222,7 @@ where
                 result.complete = false;
                 continue;
             }
-        };
-        drop(root_metadata);
+        }
 
         result.scanned_root_ids.push(root.id.clone());
         let mut directories = vec![canonical_root];
@@ -485,6 +522,45 @@ mod tests {
     }
 
     #[test]
+    fn explicit_system_directory_names_are_skipped() {
+        assert!(should_skip_directory(Path::new("C:\\Windows")));
+        assert!(should_skip_directory(Path::new("C:\\$Recycle.Bin")));
+        assert!(!should_skip_directory(Path::new("C:\\work\\artifacts")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scanner_does_not_follow_windows_directory_junctions() {
+        let temp = TestDir::new();
+        let external = temp.0.join("external");
+        let root_path = temp.0.join("root");
+        let junction = root_path.join("linked");
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(&root_path).unwrap();
+        fs::write(external.join("escaped.md"), b"must not scan").unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&external)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to create a temporary junction");
+
+        let result = scan_roots_controlled(
+            "junction".into(),
+            vec![root(&root_path)],
+            HashSet::new(),
+            ScanLimits::default(),
+            || false,
+            |_, _| {},
+        );
+
+        assert!(result.candidates.is_empty());
+    }
+
+    #[test]
     fn scanner_filters_files_and_skips_generated_directories() {
         let temp = TestDir::new();
         fs::write(temp.0.join("image.PNG"), b"image").unwrap();
@@ -567,5 +643,59 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.code == "root_unavailable"));
+    }
+
+    #[test]
+    fn entry_duration_and_file_size_limits_are_explicit() {
+        let temp = TestDir::new();
+        fs::write(temp.0.join("large.md"), b"too large").unwrap();
+        let size_limited = scan_roots_controlled(
+            "size".into(),
+            vec![root(&temp.0)],
+            HashSet::new(),
+            ScanLimits {
+                max_file_size: 1,
+                ..ScanLimits::default()
+            },
+            || false,
+            |_, _| {},
+        );
+        assert!(!size_limited.complete);
+        assert!(size_limited
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "file_size_limit"));
+
+        let entry_limited = scan_roots_controlled(
+            "entries".into(),
+            vec![root(&temp.0)],
+            HashSet::new(),
+            ScanLimits {
+                max_entries: 0,
+                ..ScanLimits::default()
+            },
+            || false,
+            |_, _| {},
+        );
+        assert!(entry_limited
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "entry_limit"));
+
+        let duration_limited = scan_roots_controlled(
+            "duration".into(),
+            vec![root(&temp.0)],
+            HashSet::new(),
+            ScanLimits {
+                max_duration: Duration::ZERO,
+                ..ScanLimits::default()
+            },
+            || false,
+            |_, _| {},
+        );
+        assert!(duration_limited
+            .warnings
+            .iter()
+            .any(|warning| warning.code == "duration_limit"));
     }
 }

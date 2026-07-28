@@ -237,8 +237,19 @@ pub async fn open_artifact(
 
 #[cfg(test)]
 mod tests {
-    use super::selected_roots;
-    use crate::artifacts::types::{ArtifactCategory, ArtifactPreferences, ArtifactScanRoot};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::{selected_roots, validated_operation_artifact};
+    use crate::artifacts::store::{
+        adopt_candidates, insert_artifact, new_artifact, save_artifact_preferences, NewArtifact,
+    };
+    use crate::artifacts::types::{
+        AdoptArtifactCandidatesRequest, ArtifactCandidate, ArtifactCategory, ArtifactPreferences,
+        ArtifactScanRoot, ArtifactScanRootInput,
+    };
+    use crate::db::SqliteDbState;
+    use uuid::Uuid;
 
     fn root(id: &str, enabled: bool) -> ArtifactScanRoot {
         ArtifactScanRoot {
@@ -264,5 +275,107 @@ mod tests {
             1
         );
         assert!(selected_roots(preferences, vec!["disabled".into()]).is_err());
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "agent-toolbox-artifact-operation-{}",
+                Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn candidate(root_id: &str, path: &Path) -> ArtifactCandidate {
+        let extension = path.extension().unwrap().to_string_lossy();
+        ArtifactCandidate {
+            scan_root_id: root_id.into(),
+            name: path.file_name().unwrap().to_string_lossy().to_string(),
+            path: path.to_string_lossy().to_string(),
+            extension: format!(".{extension}"),
+            category: if extension.eq_ignore_ascii_case("py") {
+                ArtifactCategory::Code
+            } else {
+                ArtifactCategory::Document
+            },
+            source: "untrusted".into(),
+            size_bytes: 0,
+            modified_at: "untrusted".into(),
+            already_exists: false,
+            duplicate: false,
+            adoptable: true,
+            warning: None,
+        }
+    }
+
+    #[test]
+    fn file_operations_revalidate_missing_forged_and_script_paths() {
+        let temp = TestDir::new();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let document = root.join("document.md");
+        let script = root.join("script.py");
+        let outside = temp.path().join("outside.md");
+        fs::write(&document, "document").unwrap();
+        fs::write(&script, "print('no execution')").unwrap();
+        fs::write(&outside, "outside").unwrap();
+        let state = SqliteDbState::new(temp.path()).unwrap();
+        save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("root-1".into()),
+                path: root.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![ArtifactCategory::Document, ArtifactCategory::Code],
+            }],
+        )
+        .unwrap();
+        let adopted = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                candidates: vec![candidate("root-1", &document), candidate("root-1", &script)],
+                selected_indices: vec![0, 1],
+            },
+        )
+        .unwrap();
+
+        assert!(validated_operation_artifact(&state, &adopted[0].id, true).is_ok());
+        let error = validated_operation_artifact(&state, &adopted[1].id, true).unwrap_err();
+        assert!(error.contains("Code and script"));
+
+        fs::remove_file(&document).unwrap();
+        let error = validated_operation_artifact(&state, &adopted[0].id, false).unwrap_err();
+        assert!(error.contains("no longer exists"));
+
+        let forged = new_artifact(NewArtifact {
+            name: "outside.md".into(),
+            path: outside.to_string_lossy().to_string(),
+            extension: ".md".into(),
+            category: ArtifactCategory::Document,
+            source: "Codex".into(),
+            source_root_id: "root-1".into(),
+            size_bytes: 7,
+            modified_at: "2026-01-01T00:00:00Z".into(),
+        });
+        let conn = state.conn.lock().unwrap();
+        insert_artifact(&conn, &forged).unwrap();
+        drop(conn);
+        let error = validated_operation_artifact(&state, &forged.id, false).unwrap_err();
+        assert!(error.contains("not currently accessible"));
     }
 }

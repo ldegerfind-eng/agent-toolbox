@@ -174,7 +174,7 @@ export default function ArtifactRootsDialog({
           <Button
             type="button"
             onClick={() => void onSave(roots)}
-            disabled={busy || roots.some((root) => !root.source.trim() || root.categories.length === 0)}
+            disabled={!desktopAvailable || busy || roots.some((root) => !root.source.trim() || root.categories.length === 0)}
           >
             {copy.saveRoots}
           </Button>

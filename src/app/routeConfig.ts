@@ -11,5 +11,6 @@ export const PAGE_ROUTES: RouteEntry[] = [
   { path: '/tools/:id', component: lazy(() => import('@/features/tools/pages/ToolDetailPage')) },
   { path: '/skills', component: lazy(() => import('@/features/skills/pages/SkillsPage')) },
   { path: '/mcp', component: lazy(() => import('@/features/mcp/pages/McpPage')) },
+  { path: '/artifacts', component: lazy(() => import('@/features/artifacts/pages/ArtifactsPage')) },
   { path: '/settings', component: lazy(() => import('@/features/settings/pages/SettingsPage')) },
 ]

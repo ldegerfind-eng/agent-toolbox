@@ -12,7 +12,7 @@ use crate::scan::is_directory_link;
 
 use super::path::is_within_root;
 use super::path::{canonicalize_existing, path_identity};
-use super::scanner::{extension_and_category, MAX_ARTIFACT_FILE_SIZE};
+use super::scanner::{extension_and_category, is_disallowed_system_root, MAX_ARTIFACT_FILE_SIZE};
 use super::types::{
     AdoptArtifactCandidatesRequest, Artifact, ArtifactCandidate, ArtifactCategory,
     ArtifactListQuery, ArtifactListResult, ArtifactPreferences, ArtifactScanRoot,
@@ -80,6 +80,9 @@ pub fn save_artifact_preferences(
         }
 
         let canonical = canonicalize_existing(Path::new(input.path.trim()))?;
+        if is_disallowed_system_root(&canonical) {
+            return Err("System directories cannot be used as artifact scan roots".into());
+        }
         let metadata = std::fs::symlink_metadata(&canonical).map_err(|error| {
             format!("Unable to inspect the selected scan root: {}", error.kind())
         })?;
@@ -255,27 +258,29 @@ pub fn update_artifact_status(
     )
 }
 
-pub fn new_artifact(
-    name: String,
-    path: String,
-    extension: String,
-    category: ArtifactCategory,
-    source: String,
-    source_root_id: String,
-    size_bytes: u64,
-    modified_at: String,
-) -> Artifact {
+pub struct NewArtifact {
+    pub name: String,
+    pub path: String,
+    pub extension: String,
+    pub category: ArtifactCategory,
+    pub source: String,
+    pub source_root_id: String,
+    pub size_bytes: u64,
+    pub modified_at: String,
+}
+
+pub fn new_artifact(input: NewArtifact) -> Artifact {
     let now = Utc::now().to_rfc3339();
     Artifact {
         id: Uuid::new_v4().to_string(),
-        name,
-        path,
-        extension,
-        category,
-        source,
-        source_root_id,
-        size_bytes,
-        modified_at,
+        name: input.name,
+        path: input.path,
+        extension: input.extension,
+        category: input.category,
+        source: input.source,
+        source_root_id: input.source_root_id,
+        size_bytes: input.size_bytes,
+        modified_at: input.modified_at,
         status: ArtifactStatus::Healthy,
         created_at: now.clone(),
         updated_at: now,
@@ -337,16 +342,16 @@ fn validate_candidate(
         .map(chrono::DateTime::<Utc>::from)
         .map_err(|error| format!("Unable to refresh candidate metadata: {}", error.kind()))?
         .to_rfc3339();
-    Ok(new_artifact(
+    Ok(new_artifact(NewArtifact {
         name,
-        canonical_file.to_string_lossy().to_string(),
+        path: canonical_file.to_string_lossy().to_string(),
         extension,
         category,
-        root.source.clone(),
-        root.id.clone(),
-        metadata.len(),
-        modified,
-    ))
+        source: root.source.clone(),
+        source_root_id: root.id.clone(),
+        size_bytes: metadata.len(),
+        modified_at: modified,
+    }))
 }
 
 pub fn adopt_candidates(
@@ -479,6 +484,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::artifacts::scanner::{existing_path_identities, scan_roots_controlled, ScanLimits};
     use crate::db::SqliteDbState;
 
     struct TestDir(PathBuf);
@@ -557,30 +563,30 @@ mod tests {
         let conn = state.conn.lock().unwrap();
         insert_artifact(
             &conn,
-            &new_artifact(
-                "zeta.png".into(),
-                "C:\\artifacts\\zeta.png".into(),
-                ".png".into(),
-                ArtifactCategory::Image,
-                "Codex".into(),
-                "root-1".into(),
-                20,
-                "2026-01-02T00:00:00Z".into(),
-            ),
+            &new_artifact(NewArtifact {
+                name: "zeta.png".into(),
+                path: "C:\\artifacts\\zeta.png".into(),
+                extension: ".png".into(),
+                category: ArtifactCategory::Image,
+                source: "Codex".into(),
+                source_root_id: "root-1".into(),
+                size_bytes: 20,
+                modified_at: "2026-01-02T00:00:00Z".into(),
+            }),
         )
         .unwrap();
         insert_artifact(
             &conn,
-            &new_artifact(
-                "alpha.md".into(),
-                "C:\\artifacts\\alpha.md".into(),
-                ".md".into(),
-                ArtifactCategory::Document,
-                "Claude".into(),
-                "root-2".into(),
-                10,
-                "2026-01-01T00:00:00Z".into(),
-            ),
+            &new_artifact(NewArtifact {
+                name: "alpha.md".into(),
+                path: "C:\\artifacts\\alpha.md".into(),
+                extension: ".md".into(),
+                category: ArtifactCategory::Document,
+                source: "Claude".into(),
+                source_root_id: "root-2".into(),
+                size_bytes: 10,
+                modified_at: "2026-01-01T00:00:00Z".into(),
+            }),
         )
         .unwrap();
         drop(conn);
@@ -605,16 +611,16 @@ mod tests {
         let (temp, state) = state();
         let file = temp.path().join("kept.md");
         fs::write(&file, "keep me").unwrap();
-        let artifact = new_artifact(
-            "kept.md".into(),
-            file.to_string_lossy().to_string(),
-            ".md".into(),
-            ArtifactCategory::Document,
-            "Codex".into(),
-            "root-1".into(),
-            7,
-            "2026-01-01T00:00:00Z".into(),
-        );
+        let artifact = new_artifact(NewArtifact {
+            name: "kept.md".into(),
+            path: file.to_string_lossy().to_string(),
+            extension: ".md".into(),
+            category: ArtifactCategory::Document,
+            source: "Codex".into(),
+            source_root_id: "root-1".into(),
+            size_bytes: 7,
+            modified_at: "2026-01-01T00:00:00Z".into(),
+        });
         let conn = state.conn.lock().unwrap();
         insert_artifact(&conn, &artifact).unwrap();
         assert!(insert_artifact(&conn, &artifact).is_err());
@@ -747,5 +753,149 @@ mod tests {
         fs::create_dir(&file).unwrap();
         let refreshed = refresh_artifact_health(&state, vec![adopted[0].id.clone()]).unwrap();
         assert_eq!(refreshed[0].status, ArtifactStatus::TypeChanged);
+    }
+
+    #[test]
+    fn adoption_rejects_disappeared_files_and_oversized_requests() {
+        let (temp, state) = state();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("gone.md");
+        fs::write(&file, "temporary").unwrap();
+        save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("root-1".into()),
+                path: root.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![ArtifactCategory::Document],
+            }],
+        )
+        .unwrap();
+        let gone = candidate("root-1", &file);
+        fs::remove_file(&file).unwrap();
+        let error = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                candidates: vec![gone],
+                selected_indices: vec![0],
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("unavailable"));
+
+        let mut oversized = candidate("root-1", &root.join("missing.md"));
+        oversized.path = "x".repeat(MAX_ADOPTION_REQUEST_BYTES + 1);
+        let error = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                candidates: vec![oversized],
+                selected_indices: vec![0],
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("2 MiB"));
+    }
+
+    #[test]
+    fn real_directory_workflow_requires_adoption_and_preserves_original_files() {
+        let (temp, state) = state();
+        let root_path = temp.path().join("workflow");
+        fs::create_dir(&root_path).unwrap();
+        let fixtures = [
+            ("image.png", b"image".as_slice()),
+            ("document.md", b"document".as_slice()),
+            ("code.rs", b"fn main() {}".as_slice()),
+            ("data.csv", b"name,value".as_slice()),
+            ("archive.zip", b"synthetic archive metadata".as_slice()),
+            ("ignored.exe", b"never execute".as_slice()),
+        ];
+        for (name, contents) in fixtures {
+            fs::write(root_path.join(name), contents).unwrap();
+        }
+        let preferences = save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("workflow-root".into()),
+                path: root_path.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![
+                    ArtifactCategory::Image,
+                    ArtifactCategory::Document,
+                    ArtifactCategory::Code,
+                    ArtifactCategory::Data,
+                    ArtifactCategory::Archive,
+                ],
+            }],
+        )
+        .unwrap();
+
+        let scan = scan_roots_controlled(
+            "workflow-scan".into(),
+            preferences.roots.clone(),
+            HashSet::new(),
+            ScanLimits::default(),
+            || false,
+            |_, _| {},
+        );
+        assert!(scan.complete);
+        assert_eq!(scan.candidates.len(), 5);
+        assert_eq!(
+            scan.candidates
+                .iter()
+                .map(|candidate| candidate.category)
+                .collect::<HashSet<_>>()
+                .len(),
+            5
+        );
+        let conn = state.conn.lock().unwrap();
+        assert_eq!(helpers::db_count(&conn, DbTable::Artifact).unwrap(), 0);
+        drop(conn);
+
+        let adopted = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                selected_indices: (0..scan.candidates.len()).collect(),
+                candidates: scan.candidates,
+            },
+        )
+        .unwrap();
+        assert_eq!(adopted.len(), 5);
+        assert_eq!(
+            fs::read(root_path.join("document.md")).unwrap(),
+            b"document"
+        );
+
+        let existing = existing_path_identities(
+            adopted
+                .iter()
+                .map(|artifact| artifact.path.clone())
+                .collect::<Vec<_>>(),
+        );
+        let repeated = scan_roots_controlled(
+            "workflow-rescan".into(),
+            preferences.roots,
+            existing,
+            ScanLimits::default(),
+            || false,
+            |_, _| {},
+        );
+        assert_eq!(repeated.candidates.len(), 5);
+        assert!(repeated
+            .candidates
+            .iter()
+            .all(|candidate| candidate.already_exists && !candidate.adoptable));
+
+        let removed = adopted
+            .iter()
+            .find(|artifact| artifact.name == "document.md")
+            .unwrap();
+        assert!(remove_artifact(&state, &removed.id).unwrap());
+        assert_eq!(
+            fs::read(root_path.join("document.md")).unwrap(),
+            b"document"
+        );
     }
 }
