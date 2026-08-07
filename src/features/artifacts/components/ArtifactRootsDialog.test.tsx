@@ -65,4 +65,51 @@ describe('ArtifactRootsDialog', () => {
     expect(screen.getByRole('button', { name: '添加目录' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '保存扫描目录' })).toBeDisabled()
   })
+
+  it('binds and unbinds a scan root project before saving', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(
+      <ArtifactRootsDialog
+        open
+        preferences={{
+          roots: [{
+            id: 'root-1',
+            path: 'D:\\artifacts',
+            source: 'Codex',
+            enabled: true,
+            categories: ['document'],
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          }],
+        }}
+        projects={[{
+          id: 'project-1',
+          name: 'Website',
+          description: '',
+          color: '#123ABC',
+          createdAt: '2026-01-01T00:00:00Z',
+          updatedAt: '2026-01-01T00:00:00Z',
+        }]}
+        copy={getArtifactCopy('zh-CN')}
+        busy={false}
+        desktopAvailable
+        onOpenChange={vi.fn()}
+        onSave={onSave}
+      />,
+    )
+
+    const projectSelect = screen.getByLabelText('关联项目')
+    await user.selectOptions(projectSelect, 'project-1')
+    await user.click(screen.getByRole('button', { name: '保存扫描目录' }))
+    await waitFor(() => expect(onSave).toHaveBeenNthCalledWith(1, [
+      expect.objectContaining({ id: 'root-1', projectId: 'project-1' }),
+    ]))
+
+    await user.selectOptions(projectSelect, '')
+    await user.click(screen.getByRole('button', { name: '保存扫描目录' }))
+    await waitFor(() => expect(onSave).toHaveBeenNthCalledWith(2, [
+      expect.objectContaining({ id: 'root-1', projectId: undefined }),
+    ]))
+  })
 })

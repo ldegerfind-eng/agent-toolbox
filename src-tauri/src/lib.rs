@@ -32,6 +32,7 @@ pub fn run() {
             let db_state = SqliteDbState::new(&app_dir)?;
             app.manage(db_state);
             app.manage(scan::ScanControl::default());
+            app.manage(skills::workspace_scanner::SkillWorkspaceSnapshotRegistry::default());
 
             Ok(())
         })
@@ -45,6 +46,15 @@ pub fn run() {
             artifacts::commands::refresh_artifact_health,
             artifacts::commands::reveal_artifact,
             artifacts::commands::open_artifact,
+            artifacts::commands::list_artifact_projects,
+            artifacts::commands::create_artifact_project,
+            artifacts::commands::update_artifact_project,
+            artifacts::commands::delete_artifact_project,
+            artifacts::commands::assign_artifact_root_project,
+            artifacts::commands::update_artifact_metadata,
+            artifacts::commands::scan_artifacts_incremental,
+            artifacts::commands::adopt_artifact_changes,
+            artifacts::commands::get_artifact_preview,
             settings::commands::get_settings,
             settings::commands::save_settings,
             scan::cancel_scan,
@@ -83,6 +93,7 @@ pub fn run() {
             skills::commands::add_skill,
             skills::commands::update_skill,
             skills::commands::delete_skill,
+            skills::commands::delete_skills,
             skills::commands::sync_skill,
             skills::commands::preview_skill_import,
             skills::commands::import_skills,
@@ -95,8 +106,19 @@ pub fn run() {
             skills::commands::get_skill_scan_roots,
             skills::commands::save_skill_scan_roots,
             skills::commands::inspect_skill_path,
+            skills::commands::open_scanned_skill_location,
             skills::commands::get_skill_target_roots,
             skills::commands::check_skill_health,
+            skills::workspace_commands::get_skill_workspace_preferences,
+            skills::workspace_commands::save_skill_workspace_sources,
+            skills::workspace_commands::save_skill_workspace_adapters,
+            skills::workspace_commands::save_skill_workspace_ui_state,
+            skills::workspace_commands::scan_skill_workspaces,
+            skills::workspace_commands::read_scanned_skill_content,
+            skills::workspace_commands::reveal_scanned_skill,
+            skills::workspace_commands::open_scanned_skill_file,
+            skills::workspace_commands::open_scanned_workspace_directory,
+            skills::workspace_commands::open_scanned_tool_root,
             mcp::commands::get_mcp_list,
             mcp::commands::get_mcp_detail,
             mcp::commands::add_mcp,

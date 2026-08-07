@@ -4,8 +4,10 @@ pub enum DbTable {
     ToolGroup,
     ToolPreferences,
     Skill,
+    SkillWorkspace,
     McpServer,
     Artifact,
+    ArtifactProject,
     Settings,
 }
 
@@ -16,8 +18,10 @@ impl DbTable {
             Self::ToolGroup => "tool_group",
             Self::ToolPreferences => "tool_preferences",
             Self::Skill => "skill",
+            Self::SkillWorkspace => "skill_workspace",
             Self::McpServer => "mcp_server",
             Self::Artifact => "artifact",
+            Self::ArtifactProject => "artifact_project",
             Self::Settings => "settings",
         }
     }

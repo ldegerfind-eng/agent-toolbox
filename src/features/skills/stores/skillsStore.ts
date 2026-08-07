@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { Skill } from '../types'
 import * as api from '../services/skillsApi'
+import { deduplicateSkills } from '../utils/skillSource'
 
 interface SkillsState {
   skills: Skill[]
@@ -9,6 +10,7 @@ interface SkillsState {
   loadSkills: () => Promise<void>
   addSkill: (skill: Skill) => void
   removeSkill: (id: string) => void
+  removeSkills: (ids: string[]) => void
   updateSkillInList: (skill: Skill) => void
 }
 
@@ -21,16 +23,26 @@ export const useSkillsStore = create<SkillsState>((set) => ({
     set({ loading: true, error: null })
     try {
       const skills = await api.getSkillList()
-      set({ skills, loading: false })
+      set({ skills: deduplicateSkills(skills), loading: false })
     } catch (e) {
       set({ error: String(e), loading: false })
     }
   },
 
-  addSkill: (skill: Skill) => set((s) => ({ skills: [skill, ...s.skills] })),
+  addSkill: (skill: Skill) => set((state) => ({
+    skills: deduplicateSkills([skill, ...state.skills.filter((item) => item.id !== skill.id)]),
+  })),
 
-  removeSkill: (id: string) => set((s) => ({ skills: s.skills.filter((sk) => sk.id !== id) })),
+  removeSkill: (id: string) => set((state) => ({
+    skills: state.skills.filter((skill) => skill.id !== id),
+  })),
 
-  updateSkillInList: (skill: Skill) =>
-    set((s) => ({ skills: s.skills.map((sk) => (sk.id === skill.id ? skill : sk)) })),
+  removeSkills: (ids: string[]) => {
+    const idSet = new Set(ids)
+    set((state) => ({ skills: state.skills.filter((skill) => !idSet.has(skill.id)) }))
+  },
+
+  updateSkillInList: (skill: Skill) => set((state) => ({
+    skills: deduplicateSkills([skill, ...state.skills.filter((item) => item.id !== skill.id)]),
+  })),
 }))

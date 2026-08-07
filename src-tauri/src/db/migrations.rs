@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub fn run_migrations(conn: &Connection) -> Result<(), String> {
     let mut version: i64 = conn
@@ -16,6 +16,20 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
 
     if version < 2 {
         create_artifact_table(conn)?;
+        conn.pragma_update(None, "user_version", 2)
+            .map_err(|e| e.to_string())?;
+        version = 2;
+    }
+
+    if version < 3 {
+        create_artifact_workspace(conn)?;
+        conn.pragma_update(None, "user_version", 3)
+            .map_err(|e| e.to_string())?;
+        version = 3;
+    }
+
+    if version < 4 {
+        create_skill_workspace(conn)?;
         conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(|e| e.to_string())?;
     }
@@ -72,6 +86,30 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
             ON artifact (json_extract(data, '$.category'));
         CREATE INDEX IF NOT EXISTS idx_artifact_status
             ON artifact (json_extract(data, '$.status'));
+        CREATE INDEX IF NOT EXISTS idx_artifact_project
+            ON artifact (json_extract(data, '$.projectId'));
+        CREATE INDEX IF NOT EXISTS idx_artifact_favorite
+            ON artifact (json_extract(data, '$.isFavorite'));
+        CREATE INDEX IF NOT EXISTS idx_artifact_modified
+            ON artifact (json_extract(data, '$.modifiedAt'));
+
+        CREATE TABLE IF NOT EXISTS artifact_project (
+            id TEXT PRIMARY KEY NOT NULL,
+            data TEXT NOT NULL CHECK (json_valid(data)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_project_name
+            ON artifact_project (lower(json_extract(data, '$.name')));
+        CREATE INDEX IF NOT EXISTS idx_artifact_project_updated
+            ON artifact_project (updated_at);
+
+        CREATE TABLE IF NOT EXISTS skill_workspace (
+            id TEXT PRIMARY KEY NOT NULL,
+            data TEXT NOT NULL CHECK (json_valid(data)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
 
         CREATE TABLE IF NOT EXISTS settings (
             id TEXT PRIMARY KEY NOT NULL,
@@ -82,6 +120,57 @@ pub fn run_migrations(conn: &Connection) -> Result<(), String> {
         ",
     )
     .map_err(|e| e.to_string())
+}
+
+fn create_skill_workspace(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS skill_workspace (
+            id TEXT PRIMARY KEY NOT NULL,
+            data TEXT NOT NULL CHECK (json_valid(data)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        ",
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn create_artifact_workspace(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS artifact_project (
+            id TEXT PRIMARY KEY NOT NULL,
+            data TEXT NOT NULL CHECK (json_valid(data)),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_artifact_project_name
+            ON artifact_project (lower(json_extract(data, '$.name')));
+        CREATE INDEX IF NOT EXISTS idx_artifact_project_updated
+            ON artifact_project (updated_at);
+        CREATE INDEX IF NOT EXISTS idx_artifact_project
+            ON artifact (json_extract(data, '$.projectId'));
+        CREATE INDEX IF NOT EXISTS idx_artifact_favorite
+            ON artifact (json_extract(data, '$.isFavorite'));
+        CREATE INDEX IF NOT EXISTS idx_artifact_modified
+            ON artifact (json_extract(data, '$.modifiedAt'));
+        UPDATE artifact
+        SET data = json_set(
+            data,
+            '$.projectId', NULL,
+            '$.tags', json('[]'),
+            '$.note', '',
+            '$.isFavorite', json('false'),
+            '$.lastSeenAt', COALESCE(json_extract(data, '$.modifiedAt'), updated_at),
+            '$.previewStatus', NULL
+        )
+        WHERE json_type(data, '$.tags') IS NULL;
+        ",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn create_artifact_table(conn: &Connection) -> Result<(), String> {
@@ -222,5 +311,53 @@ mod tests {
         assert!(existing.contains("Existing"));
         assert!(artifact_table_exists);
         run_migrations(&conn).unwrap();
+    }
+
+    #[test]
+    fn version_two_artifacts_upgrade_to_workspace_without_losing_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE artifact (
+                id TEXT PRIMARY KEY NOT NULL,
+                data TEXT NOT NULL CHECK (json_valid(data)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO artifact VALUES (
+                'artifact-1',
+                '{\"name\":\"kept.md\",\"path\":\"C:\\\\kept.md\",\"path_identity\":\"c:\\\\kept.md\",\"extension\":\".md\",\"category\":\"document\",\"source\":\"Codex\",\"sourceRootId\":\"root-1\",\"sizeBytes\":4,\"modifiedAt\":\"2026-01-01T00:00:00Z\",\"status\":\"healthy\"}',
+                '2026-01-01T00:00:00Z',
+                '2026-01-01T00:00:00Z'
+            );
+            PRAGMA user_version = 2;
+            ",
+        )
+        .unwrap();
+
+        run_migrations(&conn).unwrap();
+        run_migrations(&conn).unwrap();
+
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let data: String = conn
+            .query_row(
+                "SELECT data FROM artifact WHERE id='artifact-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let project_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='artifact_project')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert!(project_table);
+        assert!(data.contains("\"tags\":[]"));
+        assert!(data.contains("\"projectId\":null"));
     }
 }

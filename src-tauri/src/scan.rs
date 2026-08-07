@@ -46,6 +46,8 @@ pub struct ScanProgress {
     pub scan_id: String,
     pub domain: String,
     pub scanned: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<usize>,
     pub current_path: String,
     pub phase: String,
 }
@@ -58,12 +60,25 @@ pub fn emit_progress(
     current_path: impl Into<String>,
     phase: &str,
 ) {
+    emit_progress_with_candidates(app, scan_id, domain, scanned, None, current_path, phase);
+}
+
+pub fn emit_progress_with_candidates(
+    app: &tauri::AppHandle,
+    scan_id: &str,
+    domain: &str,
+    scanned: usize,
+    candidates: Option<usize>,
+    current_path: impl Into<String>,
+    phase: &str,
+) {
     let _ = app.emit(
         "scan-progress",
         ScanProgress {
             scan_id: scan_id.into(),
             domain: domain.into(),
             scanned,
+            candidates,
             current_path: current_path.into(),
             phase: phase.into(),
         },
@@ -127,7 +142,7 @@ pub async fn cancel_scan(
 
 #[cfg(test)]
 mod tests {
-    use super::ScanControl;
+    use super::{ScanControl, ScanProgress};
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -146,5 +161,30 @@ mod tests {
         let control = ScanControl::default();
         control.start("scan-1").unwrap();
         assert!(control.start("scan-1").is_err());
+    }
+
+    #[test]
+    fn progress_candidate_count_is_optional_for_backward_compatibility() {
+        let artifact = serde_json::to_value(ScanProgress {
+            scan_id: "scan-1".into(),
+            domain: "artifacts".into(),
+            scanned: 12,
+            candidates: Some(3),
+            current_path: "artifact.md".into(),
+            phase: "incremental".into(),
+        })
+        .unwrap();
+        assert_eq!(artifact["candidates"], 3);
+
+        let tools = serde_json::to_value(ScanProgress {
+            scan_id: "scan-2".into(),
+            domain: "tools".into(),
+            scanned: 2,
+            candidates: None,
+            current_path: "tool".into(),
+            phase: "scanning".into(),
+        })
+        .unwrap();
+        assert!(tools.get("candidates").is_none());
     }
 }

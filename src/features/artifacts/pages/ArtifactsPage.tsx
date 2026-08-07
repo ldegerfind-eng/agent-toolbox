@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   Archive,
@@ -6,6 +6,7 @@ import {
   Code2,
   Database,
   ExternalLink,
+  Eye,
   FileImage,
   FileText,
   FolderCog,
@@ -28,14 +29,21 @@ import ScanProgressDialog from '@/features/discovery/components/ScanProgressDial
 import { useScanProgress } from '@/features/discovery/hooks/useScanProgress'
 import { cn } from '@/lib/utils'
 import ArtifactPreviewDialog from '../components/ArtifactPreviewDialog'
+import ArtifactDetail from '../components/ArtifactDetail'
+import ArtifactProjectDialog from '../components/ArtifactProjectDialog'
+import ArtifactProjectSidebar, { type ProjectSelection } from '../components/ArtifactProjectSidebar'
+import ArtifactQuickScanPreview from '../components/ArtifactQuickScanPreview'
 import ArtifactRootsDialog from '../components/ArtifactRootsDialog'
 import { getArtifactCopy } from '../copy'
 import * as api from '../services/artifactsApi'
 import { useArtifactsStore } from '../stores/artifactsStore'
+import { useArtifactPreview } from '../useArtifactPreview'
 import type {
   Artifact,
   ArtifactCategory,
   ArtifactPreferences,
+  ArtifactProject,
+  ArtifactIncrementalScanResult,
   ArtifactScanResult,
   ArtifactStatus,
 } from '../types'
@@ -46,8 +54,9 @@ export default function ArtifactsPage() {
   const { i18n } = useTranslation()
   const copy = getArtifactCopy(i18n.language)
   const desktopAvailable = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
-  const { artifacts, total, sources, query, loading, error, setQuery, loadArtifacts } = useArtifactsStore()
+  const { artifacts, total, sources, projects, query, loading, error, setQuery, loadArtifacts, loadProjects } = useArtifactsStore()
   const scanProgress = useScanProgress('artifacts')
+  const { state: previewState, load: loadPreviewRequest, invalidate: invalidatePreview } = useArtifactPreview()
   const [preferences, setPreferences] = useState<ArtifactPreferences>(emptyPreferences)
   const [preferencesLoading, setPreferencesLoading] = useState(true)
   const [rootsOpen, setRootsOpen] = useState(false)
@@ -56,6 +65,15 @@ export default function ArtifactsPage() {
   const [busy, setBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [removeTarget, setRemoveTarget] = useState<Artifact | null>(null)
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false)
+  const [editingProject, setEditingProject] = useState<ArtifactProject | null>(null)
+  const [deleteProjectTarget, setDeleteProjectTarget] = useState<ArtifactProject | null>(null)
+  const [detailArtifact, setDetailArtifact] = useState<Artifact | null>(null)
+  const [incrementalResult, setIncrementalResult] = useState<ArtifactIncrementalScanResult | null>(null)
+  const [incrementalSelected, setIncrementalSelected] = useState<number[]>([])
+  const selectedProject: ProjectSelection = query.unclassifiedOnly
+    ? 'unclassified'
+    : query.projectId ?? 'all'
 
   useEffect(() => {
     let mounted = true
@@ -65,6 +83,8 @@ export default function ArtifactsPage() {
       .finally(() => { if (mounted) setPreferencesLoading(false) })
     return () => { mounted = false }
   }, [])
+
+  useEffect(() => { void loadProjects() }, [loadProjects])
 
   useEffect(() => {
     void loadArtifacts()
@@ -78,6 +98,11 @@ export default function ArtifactsPage() {
     query.categories,
     query.sources,
     query.statuses,
+    query.projectId,
+    query.unclassifiedOnly,
+    query.tags,
+    query.favoriteOnly,
+    query.view,
   ])
 
   const enabledRoots = preferences.roots.filter((root) => root.enabled)
@@ -128,6 +153,115 @@ export default function ArtifactsPage() {
     }
   }
 
+  const selectProject = (selection: ProjectSelection) => {
+    setQuery({
+      projectId: selection !== 'all' && selection !== 'unclassified' ? selection : undefined,
+      unclassifiedOnly: selection === 'unclassified',
+    })
+  }
+
+  const saveProject = async (input: Parameters<typeof api.createArtifactProject>[0]) => {
+    setBusy(true)
+    try {
+      if (editingProject) await api.updateArtifactProject(editingProject.id, input)
+      else await api.createArtifactProject(input)
+      await loadProjects()
+      setProjectDialogOpen(false)
+      setEditingProject(null)
+      toast.success(copy.projectSaved)
+    } catch (projectError) {
+      toast.error(String(projectError))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const deleteProject = async () => {
+    if (!deleteProjectTarget) return
+    setBusy(true)
+    try {
+      await api.deleteArtifactProject(deleteProjectTarget.id)
+      if (selectedProject === deleteProjectTarget.id) selectProject('unclassified')
+      setDeleteProjectTarget(null)
+      await Promise.all([loadProjects(), loadArtifacts()])
+      const latest = await api.getArtifactPreferences()
+      setPreferences(latest)
+      toast.success(copy.projectDeleted)
+    } catch (projectError) {
+      toast.error(String(projectError))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const startQuickScan = async () => {
+    if (!desktopAvailable || enabledRoots.length === 0) return
+    const rootIds = enabledRoots
+      .filter((root) => selectedProject === 'all'
+        || (selectedProject === 'unclassified' ? !root.projectId : root.projectId === selectedProject))
+      .map((root) => root.id)
+    if (rootIds.length === 0) {
+      toast.error(copy.noEnabledProjectRoots)
+      return
+    }
+    setBusy(true)
+    const scanId = scanProgress.begin()
+    try {
+      const result = await api.scanArtifactsIncremental(scanId, rootIds)
+      setIncrementalResult(result)
+      setIncrementalSelected(result.candidates
+        .map((change, index) => change.kind !== 'existing' && change.candidate.adoptable ? index : -1)
+        .filter((index) => index >= 0))
+      await loadArtifacts()
+    } catch (scanError) {
+      if (!String(scanError).toLowerCase().includes('cancel')) toast.error(String(scanError))
+    } finally {
+      scanProgress.finish()
+      setBusy(false)
+    }
+  }
+
+  const adoptChanges = async () => {
+    if (!incrementalResult || incrementalSelected.length === 0) return
+    setBusy(true)
+    try {
+      const adopted = await api.adoptArtifactChanges(incrementalResult.candidates, incrementalSelected)
+      const updatedDetail = detailArtifact ? adopted.find((artifact) => artifact.id === detailArtifact.id) : undefined
+      if (updatedDetail) {
+        invalidatePreview()
+        setDetailArtifact(updatedDetail)
+      }
+      setIncrementalResult(null)
+      setIncrementalSelected([])
+      await loadArtifacts()
+      toast.success(copy.changesAdopted)
+    } catch (adoptError) {
+      toast.error(String(adoptError))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const saveMetadata = async (metadata: Parameters<typeof api.updateArtifactMetadata>[1]) => {
+    if (!detailArtifact) return
+    setBusy(true)
+    try {
+      const updated = await api.updateArtifactMetadata(detailArtifact.id, metadata)
+      setDetailArtifact(updated)
+      await loadArtifacts()
+      toast.success(copy.metadataSaved)
+    } catch (metadataError) {
+      toast.error(String(metadataError))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const loadPreview = useCallback(() => {
+    if (!detailArtifact || detailArtifact.category !== 'image') return
+    void loadPreviewRequest(detailArtifact)
+  }, [detailArtifact, loadPreviewRequest])
+
   const adoptSelected = async () => {
     if (!scanResult || selectedIndices.length === 0) return
     setBusy(true)
@@ -151,7 +285,11 @@ export default function ArtifactsPage() {
     }
     setRefreshing(true)
     try {
-      await api.refreshArtifactHealth(ids)
+      const refreshed = await api.refreshArtifactHealth(ids)
+      if (detailArtifact && (ids.length === 0 || ids.includes(detailArtifact.id))) {
+        invalidatePreview()
+        setDetailArtifact(refreshed.find((artifact) => artifact.id === detailArtifact.id) ?? null)
+      }
       await loadArtifacts()
       toast.success(copy.refresh)
     } catch (refreshError) {
@@ -200,8 +338,8 @@ export default function ArtifactsPage() {
 
   return (
     <div className="flex h-full min-w-0 flex-col bg-bg-base">
-      <header className="border-b border-border bg-bg-card px-4 py-4 sm:px-6">
-        <div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
+      <header className="artifact-page-header border-b border-border bg-bg-card px-4 py-4 sm:px-6">
+        <div className="artifact-page-header-content flex flex-col gap-4">
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-text-primary">{copy.title}</h1>
             <p className="mt-1 max-w-3xl text-sm leading-6 text-text-secondary">{copy.subtitle}</p>
@@ -216,6 +354,9 @@ export default function ArtifactsPage() {
             <Button className="min-h-11 cursor-pointer" onClick={() => void startScan()} disabled={busy || enabledRoots.length === 0 || !desktopAvailable}>
               <FolderSearch className="mr-1 h-4 w-4" />{copy.scan}
             </Button>
+            <Button className="min-h-11 cursor-pointer" variant="outline" onClick={() => void startQuickScan()} disabled={busy || enabledRoots.length === 0 || !desktopAvailable}>
+              <RefreshCw className="mr-1 h-4 w-4" />{copy.quickScan}
+            </Button>
           </div>
         </div>
       </header>
@@ -227,7 +368,18 @@ export default function ArtifactsPage() {
       )}
 
       <main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
-        <div className="mx-auto max-w-[1500px] space-y-5">
+        <div className="artifact-workspace-container mx-auto max-w-[1500px]">
+          <div className="artifact-workspace grid gap-5">
+          <ArtifactProjectSidebar
+            projects={projects}
+            selected={selectedProject}
+            copy={copy}
+            onSelect={selectProject}
+            onCreate={() => { setEditingProject(null); setProjectDialogOpen(true) }}
+            onEdit={(project) => { setEditingProject(project); setProjectDialogOpen(true) }}
+            onDelete={setDeleteProjectTarget}
+          />
+          <div className="min-w-0 space-y-5">
           <section className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-3" aria-label="Artifact summary">
             {summary.map(({ label, value, icon: Icon }) => (
               <div key={label} className="flex items-center gap-3 bg-bg-card px-4 py-3">
@@ -242,8 +394,18 @@ export default function ArtifactsPage() {
             ))}
           </section>
 
-          {preferences.roots.length > 0 && (
-            <section className="grid gap-3 rounded-lg border border-border bg-bg-card p-3 lg:grid-cols-[minmax(220px,1fr)_repeat(4,minmax(130px,auto))]">
+          {!preferencesLoading && preferences.roots.length === 0 && artifacts.length > 0 && (
+            <section className="flex flex-col gap-3 rounded-lg border border-status-warning/30 bg-status-warning/10 p-4 sm:flex-row sm:items-center sm:justify-between" role="status">
+              <div>
+                <h2 className="font-medium text-text-primary">{copy.noRootsTitle}</h2>
+                <p className="mt-1 text-sm leading-6 text-text-secondary">{copy.noRootsBody}</p>
+              </div>
+              <Button type="button" variant="outline" className="shrink-0" onClick={() => setRootsOpen(true)}>{copy.addRoot}</Button>
+            </section>
+          )}
+
+          {(preferences.roots.length > 0 || artifacts.length > 0) && (
+            <section className="grid gap-3 rounded-lg border border-border bg-bg-card p-3 xl:grid-cols-[minmax(220px,1fr)_repeat(4,minmax(130px,auto))]">
               <label className="relative block">
                 <span className="sr-only">{copy.search}</span>
                 <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" aria-hidden="true" />
@@ -254,6 +416,28 @@ export default function ArtifactsPage() {
                 value={query.categories[0] ?? 'all'}
                 onChange={(value) => setQuery({ categories: value === 'all' ? [] : [value as ArtifactCategory] })}
                 options={[['all', copy.allCategories], ['image', 'Image'], ['document', 'Document'], ['code', 'Code'], ['data', 'Data'], ['archive', 'Archive']]}
+              />
+              <Input
+                aria-label={copy.tagFilter}
+                value={query.tags?.[0] ?? ''}
+                onChange={(event) => {
+                  const tag = event.target.value.trim()
+                  setQuery({ tags: tag ? [tag] : [] })
+                }}
+                className="h-11"
+                placeholder={copy.tagFilter}
+              />
+              <FilterSelect
+                label={copy.favoriteFilter}
+                value={query.favoriteOnly ? 'favorite' : 'all'}
+                onChange={(value) => setQuery({ favoriteOnly: value === 'favorite' })}
+                options={[['all', copy.allFavoriteStatuses], ['favorite', copy.favoritesOnly]]}
+              />
+              <FilterSelect
+                label={copy.workspaceView}
+                value={query.view ?? 'all'}
+                onChange={(value) => setQuery({ view: value as typeof query.view })}
+                options={[['all', copy.all], ['recent_added', copy.recentAdded], ['recent_modified', copy.recentModified], ['invalid', copy.invalidArtifacts]]}
               />
               <FilterSelect
                 label={copy.allSources}
@@ -284,13 +468,13 @@ export default function ArtifactsPage() {
 
           {loading || preferencesLoading ? (
             <div className="space-y-2">{Array.from({ length: 5 }).map((_, index) => <Skeleton key={index} className="h-20 w-full rounded-lg" />)}</div>
-          ) : preferences.roots.length === 0 ? (
+          ) : preferences.roots.length === 0 && artifacts.length === 0 ? (
             <EmptyState icon={FolderSearch} title={copy.noRootsTitle} body={copy.noRootsBody} action={copy.addRoot} onAction={() => setRootsOpen(true)} />
           ) : artifacts.length === 0 ? (
             <EmptyState icon={Library} title={copy.emptyTitle} body={copy.emptyBody} action={copy.scan} onAction={() => void startScan()} disabled={!desktopAvailable || enabledRoots.length === 0} />
           ) : (
-            <section className="overflow-hidden rounded-lg border border-border bg-bg-card" aria-label={copy.title}>
-              <div className="hidden grid-cols-[minmax(260px,1fr)_110px_130px_130px_190px] gap-4 border-b border-border bg-bg-hover/40 px-4 py-2 text-xs font-medium uppercase tracking-wider text-text-muted lg:grid">
+            <section className="artifact-list overflow-hidden rounded-lg border border-border bg-bg-card" aria-label={copy.title}>
+              <div className="artifact-list-header grid-cols-[minmax(260px,1fr)_110px_130px_130px_190px] gap-4 border-b border-border bg-bg-hover/40 px-4 py-2 text-xs font-medium uppercase tracking-wider text-text-muted">
                 <span>Artifact</span><span>Type</span><span>Source</span><span>Status</span><span className="text-right">Actions</span>
               </div>
               <div className="divide-y divide-border">
@@ -306,6 +490,7 @@ export default function ArtifactsPage() {
                     onOpen={() => void runDesktopAction('open', artifact)}
                     onRefresh={() => void refreshHealth([artifact.id])}
                     onRemove={() => setRemoveTarget(artifact)}
+                    onDetails={() => { invalidatePreview(); setDetailArtifact(artifact) }}
                   />
                 ))}
               </div>
@@ -319,12 +504,29 @@ export default function ArtifactsPage() {
               <Button variant="outline" disabled={query.page >= totalPages} onClick={() => setQuery({ page: query.page + 1 })}>{copy.next}</Button>
             </nav>
           )}
+          </div>
+          </div>
         </div>
       </main>
 
-      <ArtifactRootsDialog open={rootsOpen} preferences={preferences} copy={copy} busy={busy} desktopAvailable={desktopAvailable} onOpenChange={setRootsOpen} onSave={saveRoots} />
+      <ArtifactRootsDialog open={rootsOpen} preferences={preferences} projects={projects} copy={copy} busy={busy} desktopAvailable={desktopAvailable} onOpenChange={setRootsOpen} onSave={saveRoots} />
       <ArtifactPreviewDialog result={scanResult} selectedIndices={selectedIndices} copy={copy} busy={busy} onSelectedIndicesChange={setSelectedIndices} onClose={() => { setScanResult(null); setSelectedIndices([]) }} onAdopt={() => void adoptSelected()} />
-      <ScanProgressDialog progress={scanProgress.progress} cancelling={scanProgress.cancelling} title={copy.scan} scanningLabel={copy.scan} cancellingLabel={`${copy.cancel}…`} cancelLabel={copy.cancel} onCancel={() => void scanProgress.cancel()} />
+      <ArtifactQuickScanPreview result={incrementalResult} selectedIndices={incrementalSelected} busy={busy} copy={copy} onSelectedIndicesChange={setIncrementalSelected} onClose={() => { setIncrementalResult(null); setIncrementalSelected([]) }} onAdopt={() => void adoptChanges()} />
+      <ArtifactProjectDialog open={projectDialogOpen} project={editingProject} copy={copy} busy={busy} onOpenChange={(open) => { setProjectDialogOpen(open); if (!open) setEditingProject(null) }} onSave={saveProject} />
+      <ArtifactDetail
+        artifact={detailArtifact}
+        projects={projects}
+        copy={copy}
+        busy={busy}
+        preview={previewState}
+        desktopAvailable={desktopAvailable}
+        onOpenChange={(open) => { if (!open) { invalidatePreview(); setDetailArtifact(null) } }}
+        onLoadPreview={loadPreview}
+        onOpen={() => { if (detailArtifact) void runDesktopAction('open', detailArtifact) }}
+        onReveal={() => { if (detailArtifact) void runDesktopAction('reveal', detailArtifact) }}
+        onSave={saveMetadata}
+      />
+      <ScanProgressDialog progress={scanProgress.progress} cancelling={scanProgress.cancelling} title={copy.scan} scanningLabel={copy.scan} cancellingLabel={`${copy.cancel}…`} cancelLabel={copy.cancel} checkedLabel={copy.checkedCount} candidateLabel={copy.candidateCount} phaseLabel={copy.scanPhase} onCancel={() => void scanProgress.cancel()} />
       <Dialog open={removeTarget !== null} onOpenChange={(open) => { if (!open) setRemoveTarget(null) }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{copy.removeTitle}</DialogTitle><DialogDescription>{copy.removeBody}</DialogDescription></DialogHeader>
@@ -333,6 +535,16 @@ export default function ArtifactsPage() {
             <Button variant="outline" onClick={() => setRemoveTarget(null)} disabled={busy}>{copy.cancel}</Button>
             <Button variant="destructive" onClick={() => void removeRecord()} disabled={busy}>{copy.removeRecord}</Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={deleteProjectTarget !== null} onOpenChange={(open) => { if (!open) setDeleteProjectTarget(null) }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>{copy.deleteProjectTitle}</DialogTitle><DialogDescription>{copy.deleteProjectBody}</DialogDescription></DialogHeader>
+          <div className="rounded-md bg-bg-hover px-3 py-2 text-sm text-text-secondary">
+            <p className="font-medium text-text-primary">{deleteProjectTarget?.name}</p>
+            <p className="mt-1">{copy.deleteProjectImpact(deleteProjectTarget?.rootCount ?? 0, deleteProjectTarget?.artifactCount ?? 0)}</p>
+          </div>
+          <DialogFooter><Button variant="outline" onClick={() => setDeleteProjectTarget(null)} disabled={busy}>{copy.cancel}</Button><Button variant="destructive" onClick={() => void deleteProject()} disabled={busy}>{copy.deleteProjectAction}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </div>
@@ -361,7 +573,7 @@ function EmptyState({ icon: Icon, title, body, action, disabled, onAction }: { i
   )
 }
 
-function ArtifactRow({ artifact, copy, desktopAvailable, refreshing, onCopy, onReveal, onOpen, onRefresh, onRemove }: {
+function ArtifactRow({ artifact, copy, desktopAvailable, refreshing, onCopy, onReveal, onOpen, onRefresh, onRemove, onDetails }: {
   artifact: Artifact
   copy: ReturnType<typeof getArtifactCopy>
   desktopAvailable: boolean
@@ -371,11 +583,12 @@ function ArtifactRow({ artifact, copy, desktopAvailable, refreshing, onCopy, onR
   onOpen: () => void
   onRefresh: () => void
   onRemove: () => void
+  onDetails: () => void
 }) {
   const Icon = categoryIcon(artifact.category)
   const canOpen = artifact.category !== 'code' && artifact.status === 'healthy' && desktopAvailable
   return (
-    <article className="grid gap-3 px-4 py-3 transition-colors hover:bg-bg-hover/40 lg:grid-cols-[minmax(260px,1fr)_110px_130px_130px_190px] lg:items-center lg:gap-4">
+    <article className="artifact-row grid gap-3 px-4 py-3 transition-colors hover:bg-bg-hover/40">
       <div className="flex min-w-0 items-center gap-3">
         <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md bg-bg-hover text-brand-primary"><Icon className="h-5 w-5" aria-hidden="true" /></div>
         <div className="min-w-0">
@@ -387,7 +600,8 @@ function ArtifactRow({ artifact, copy, desktopAvailable, refreshing, onCopy, onR
       <Badge variant="outline" className="w-fit">{artifact.category}</Badge>
       <span className="truncate text-sm text-text-secondary">{artifact.source}</span>
       <StatusBadge status={artifact.status} copy={copy} />
-      <div className="flex flex-wrap justify-start gap-1 lg:justify-end">
+      <div className="artifact-row-actions flex flex-wrap justify-start gap-1">
+        <ActionButton label={artifact.category === 'image' ? copy.previewImage : copy.viewDetails} onClick={onDetails}><Eye className="h-4 w-4" /></ActionButton>
         <ActionButton label={copy.copyPath} onClick={onCopy}><Clipboard className="h-4 w-4" /></ActionButton>
         <ActionButton label={copy.reveal} onClick={onReveal} disabled={!desktopAvailable || artifact.status !== 'healthy'}><FolderOpen className="h-4 w-4" /></ActionButton>
         <ActionButton label={copy.open} onClick={onOpen} disabled={!canOpen}><ExternalLink className="h-4 w-4" /></ActionButton>

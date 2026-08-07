@@ -12,6 +12,7 @@ describe('ScanProgressDialog', () => {
           scanId: 'scan-1',
           domain: 'tools',
           scanned: 125,
+          candidates: 7,
           currentPath: 'D:\\soft\\Devin',
           phase: 'scanning',
         }}
@@ -24,7 +25,10 @@ describe('ScanProgressDialog', () => {
       />,
     )
 
-    expect(screen.getByText(/已检查目录 · 125/)).toBeInTheDocument()
+    expect(screen.getByText('已检查目录')).toBeInTheDocument()
+    expect(screen.getByText('检查数: 125')).toBeInTheDocument()
+    expect(screen.getByText('候选数: 7')).toBeInTheDocument()
+    expect(screen.getByText('阶段: scanning')).toBeInTheDocument()
     expect(screen.getByText('D:\\soft\\Devin')).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: '取消扫描' }))
     expect(onCancel).toHaveBeenCalledOnce()

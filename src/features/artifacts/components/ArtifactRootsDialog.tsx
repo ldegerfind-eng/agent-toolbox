@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
-import type { ArtifactCategory, ArtifactScanRootInput, ArtifactPreferences } from '../types'
+import type { ArtifactCategory, ArtifactScanRootInput, ArtifactPreferences, ArtifactProject } from '../types'
 import type { ArtifactCopy } from '../copy'
 
 const categoryOptions: { value: ArtifactCategory; label: string }[] = [
@@ -26,6 +26,7 @@ interface Props {
   copy: ArtifactCopy
   busy: boolean
   desktopAvailable: boolean
+  projects?: ArtifactProject[]
   onOpenChange: (open: boolean) => void
   onSave: (roots: ArtifactScanRootInput[]) => Promise<void>
 }
@@ -36,6 +37,7 @@ export default function ArtifactRootsDialog({
   copy,
   busy,
   desktopAvailable,
+  projects = [],
   onOpenChange,
   onSave,
 }: Props) {
@@ -44,12 +46,13 @@ export default function ArtifactRootsDialog({
 
   useEffect(() => {
     if (open) {
-      setRoots(preferences.roots.map(({ id, path, source, enabled, categories }) => ({
+      setRoots(preferences.roots.map(({ id, path, source, enabled, categories, projectId }) => ({
         id,
         path,
         source,
         enabled,
         categories: [...categories],
+        projectId,
       })))
     }
   }, [open, preferences])
@@ -144,6 +147,18 @@ export default function ArtifactRootsDialog({
                       ))}
                     </div>
                   </fieldset>
+                  <label className="mt-3 block text-sm font-medium text-text-primary">
+                    {copy.rootProject}
+                    <select
+                      aria-label={copy.rootProject}
+                      value={root.projectId ?? ''}
+                      onChange={(event) => updateRoot(index, { projectId: event.target.value || undefined })}
+                      className="mt-1 h-10 w-full rounded-md border border-border bg-bg-base px-3 text-sm text-text-secondary"
+                    >
+                      <option value="">{copy.unclassified}</option>
+                      {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                    </select>
+                  </label>
                 </div>
                 <div className="flex shrink-0 gap-1">
                   <Button type="button" variant="ghost" size="icon" title={copy.chooseDifferent} aria-label={copy.chooseDifferent} onClick={() => void chooseDirectory(index)}>

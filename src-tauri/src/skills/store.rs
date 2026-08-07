@@ -4,6 +4,7 @@ use crate::db::helpers;
 use crate::db::schema::DbTable;
 use crate::db::SqliteDbState;
 use rusqlite::Connection;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 fn path_key(path: &str) -> String {
@@ -42,33 +43,58 @@ fn path_key(path: &str) -> String {
     }
 }
 
+fn skill_directory_key(skill: &Skill) -> Option<String> {
+    if !skill.central_path.trim().is_empty() {
+        return Some(path_key(&skill.central_path));
+    }
+
+    let source_root = skill.source_root.as_deref()?.trim();
+    let source_relative_path = skill.source_relative_path.as_deref()?.trim();
+    let relative_path = Path::new(source_relative_path);
+    if source_root.is_empty()
+        || source_relative_path.is_empty()
+        || relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+
+    let package_path = Path::new(source_root).join(relative_path);
+    Some(path_key(&package_path.to_string_lossy()))
+}
+
+fn deduplicate_skill_list(skills: Vec<Skill>) -> Vec<Skill> {
+    let mut seen_paths = HashSet::new();
+    skills
+        .into_iter()
+        .filter(|skill| {
+            skill_directory_key(skill)
+                .map(|path| seen_paths.insert(path))
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
 fn validate_skill_identity(
     conn: &Connection,
     skill: &Skill,
     exclude_id: Option<&str>,
 ) -> Result<(), String> {
-    let skill_name = skill.name.trim();
-    if skill_name.is_empty() {
-        return Err("Skill name is required".into());
-    }
-    let candidate_path =
-        (!skill.central_path.trim().is_empty()).then(|| path_key(&skill.central_path));
+    let candidate_path = skill_directory_key(skill);
     for existing in helpers::db_list(conn, DbTable::Skill, None)?
         .into_iter()
         .map(adapter::from_db_value)
         .filter(|existing| Some(existing.id.as_str()) != exclude_id)
     {
-        if candidate_path.as_ref().is_some_and(|path| {
-            !existing.central_path.trim().is_empty() && *path == path_key(&existing.central_path)
-        }) {
+        if candidate_path
+            .as_ref()
+            .is_some_and(|path| skill_directory_key(&existing).as_ref() == Some(path))
+        {
             return Err(format!(
                 "Skill path is already managed by {}: {}",
                 existing.name, existing.central_path
-            ));
-        }
-        if existing.name.trim().eq_ignore_ascii_case(skill_name) && !skill.independent_copy {
-            return Err(format!(
-                "A managed Skill already uses this name: {skill_name}. Mark it as an independent copy to keep both."
             ));
         }
     }
@@ -82,7 +108,9 @@ pub fn load_skill_list(state: &SqliteDbState) -> Result<Vec<Skill>, String> {
         DbTable::Skill,
         Some("json_extract(data, '$.sort_index') ASC, updated_at DESC"),
     )?;
-    Ok(rows.into_iter().map(adapter::from_db_value).collect())
+    Ok(deduplicate_skill_list(
+        rows.into_iter().map(adapter::from_db_value).collect(),
+    ))
 }
 
 pub fn load_skill(state: &SqliteDbState, id: &str) -> Result<Option<Skill>, String> {
@@ -133,6 +161,28 @@ pub fn create_skill_with_conn(
     s.updated_at = now;
     helpers::db_put(conn, DbTable::Skill, &s.id, &adapter::to_db_value(&s))?;
     Ok(s)
+}
+
+pub fn update_scanned_skill_source_with_conn(
+    conn: &Connection,
+    skill: &Skill,
+    source_root: String,
+    source_relative_path: String,
+) -> Result<Skill, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut updated = skill.clone();
+    updated.source_root = Some(source_root);
+    updated.source_relative_path = Some(source_relative_path);
+    updated.source_health = "ok".into();
+    updated.last_scanned_at = Some(now.clone());
+    updated.updated_at = now;
+    helpers::db_put(
+        conn,
+        DbTable::Skill,
+        &updated.id,
+        &adapter::to_db_value(&updated),
+    )?;
+    Ok(updated)
 }
 
 pub fn update_skill(
@@ -200,6 +250,36 @@ pub fn delete_skill(state: &SqliteDbState, id: &str) -> Result<bool, String> {
     helpers::db_delete(&conn, DbTable::Skill, id)
 }
 
+pub fn delete_skills(state: &SqliteDbState, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Err("Select at least one Skill to delete".into());
+    }
+
+    let mut unique_ids = HashSet::with_capacity(ids.len());
+    for id in ids {
+        if id.trim().is_empty() || !unique_ids.insert(id) {
+            return Err("Skill IDs must be unique and non-empty".into());
+        }
+    }
+
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    for id in ids {
+        if helpers::db_get(&tx, DbTable::Skill, id)?.is_none() {
+            return Err(format!("Skill {id} was not found during batch deletion"));
+        }
+    }
+    for id in ids {
+        if !helpers::db_delete(&tx, DbTable::Skill, id)? {
+            return Err(format!("Skill {id} could not be deleted"));
+        }
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(ids.to_vec())
+}
+
 pub fn save_synced_skill(state: &SqliteDbState, skill: &Skill) -> Result<Skill, String> {
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let mut updated = skill.clone();
@@ -213,14 +293,78 @@ pub fn save_synced_skill(state: &SqliteDbState, skill: &Skill) -> Result<Skill, 
     Ok(updated)
 }
 
+pub fn save_skill_health_sync(
+    state: &SqliteDbState,
+    checked: Vec<Skill>,
+    removed_ids: &[String],
+) -> Result<Vec<Skill>, String> {
+    let conn = state.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let checked = checked
+        .into_iter()
+        .map(|mut skill| {
+            skill.updated_at = chrono::Utc::now().to_rfc3339();
+            helpers::db_put(
+                &tx,
+                DbTable::Skill,
+                &skill.id,
+                &adapter::to_db_value(&skill),
+            )?;
+            Ok(skill)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    for id in removed_ids {
+        if !helpers::db_delete(&tx, DbTable::Skill, id)? {
+            return Err(format!(
+                "Skill {id} was not found during health synchronization"
+            ));
+        }
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(checked)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{create_skill, update_skill};
+    use super::{
+        create_skill, deduplicate_skill_list, delete_skills, load_skill, save_skill_health_sync,
+        update_skill,
+    };
     use crate::db::SqliteDbState;
-    use crate::skills::types::{CreateSkillPayload, UpdateSkillPayload};
+    use crate::skills::types::{CreateSkillPayload, Skill, UpdateSkillPayload};
 
     #[test]
-    fn duplicate_paths_are_rejected_and_duplicate_names_require_independent_copy() {
+    fn legacy_path_variants_are_hidden_without_merging_same_named_skills() {
+        let current = Skill {
+            id: "current".into(),
+            name: "writing".into(),
+            central_path: r"D:\Projects\project-a\skills\writing".into(),
+            ..Default::default()
+        };
+        let legacy = Skill {
+            id: "legacy".into(),
+            name: "writing".into(),
+            central_path: r"d:/projects/project-a/skills/writing/".into(),
+            ..Default::default()
+        };
+        let other_project = Skill {
+            id: "other-project".into(),
+            name: "writing".into(),
+            central_path: r"E:\Projects\project-b\skills\writing".into(),
+            ..Default::default()
+        };
+
+        let visible = deduplicate_skill_list(vec![current, legacy, other_project]);
+
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].id, "current");
+        assert_eq!(visible[1].id, "other-project");
+    }
+
+    #[test]
+    fn duplicate_paths_are_rejected_but_same_named_skills_are_allowed() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-skill-identity-{}",
             uuid::Uuid::new_v4()
@@ -236,15 +380,16 @@ mod tests {
         )
         .unwrap();
 
-        assert!(create_skill(
+        let second = create_skill(
             &state,
             CreateSkillPayload {
                 name: "Review".into(),
                 central_path: Some(root.join("review-two").to_string_lossy().to_string()),
                 ..Default::default()
-            }
+            },
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(second.name, "Review");
         assert!(create_skill(
             &state,
             CreateSkillPayload {
@@ -266,15 +411,114 @@ mod tests {
         )
         .unwrap();
         assert!(copy.independent_copy);
-        assert!(update_skill(
+        let updated = update_skill(
             &state,
             &copy.id,
             UpdateSkillPayload {
                 independent_copy: Some(false),
                 ..Default::default()
-            }
+            },
         )
-        .is_err());
+        .unwrap();
+        assert!(!updated.independent_copy);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn batch_delete_removes_all_indexes_or_none() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-batch-delete-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = SqliteDbState::new(&root).unwrap();
+        let first = create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "First".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let second = create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Second".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            delete_skills(&state, &[first.id.clone(), second.id.clone()]).unwrap(),
+            vec![first.id.clone(), second.id.clone()]
+        );
+        assert!(load_skill(&state, &first.id).unwrap().is_none());
+        assert!(load_skill(&state, &second.id).unwrap().is_none());
+
+        let retained = create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Retained".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(delete_skills(&state, &[retained.id.clone(), "missing".into()]).is_err());
+        assert!(load_skill(&state, &retained.id).unwrap().is_some());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn health_sync_rolls_back_updates_when_index_removal_fails() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-health-sync-rollback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = SqliteDbState::new(&root).unwrap();
+        let retained = create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Retained".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let removed = create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Removed".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        {
+            let conn = state.conn.lock().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_health_delete BEFORE DELETE ON skill \
+                 WHEN OLD.id = '{}' BEGIN SELECT RAISE(ABORT, 'forced health sync failure'); END;",
+                removed.id
+            ))
+            .unwrap();
+        }
+        let mut updated = retained.clone();
+        updated.source_health = "ok".into();
+
+        assert!(
+            save_skill_health_sync(&state, vec![updated], std::slice::from_ref(&removed.id))
+                .is_err()
+        );
+        assert_eq!(
+            load_skill(&state, &retained.id)
+                .unwrap()
+                .unwrap()
+                .source_health,
+            "unknown"
+        );
+        assert!(load_skill(&state, &removed.id).unwrap().is_some());
 
         drop(state);
         let _ = std::fs::remove_dir_all(root);

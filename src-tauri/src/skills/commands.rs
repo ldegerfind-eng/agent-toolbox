@@ -36,6 +36,18 @@ fn default_skill_scan_scope_mode() -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillScanRootKind {
+    ProjectCollection,
+    DirectSkillCollection,
+}
+
+#[derive(Debug, Clone)]
+struct SkillScanRoot {
+    path: PathBuf,
+    kind: SkillScanRootKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SkillTraversalStop {
     Complete,
     Cancelled,
@@ -119,31 +131,21 @@ fn copy_directory_contents(source: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_skill_name(name: &str) -> Result<&str, String> {
+fn validate_skill_display_name(name: &str) -> Result<(), String> {
     let trimmed = name.trim();
-    let invalid_windows_name = [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-    ];
-    if trimmed.is_empty()
-        || trimmed == "."
-        || trimmed == ".."
-        || trimmed != name
-        || trimmed.ends_with('.')
-        || trimmed.chars().any(|character| {
-            character.is_control()
-                || matches!(
-                    character,
-                    '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*'
-                )
-        })
-        || invalid_windows_name
-            .iter()
-            .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
-    {
-        return Err("Skill name must be a safe single directory name".into());
+    if trimmed.is_empty() {
+        return Err("Skill name is required".into());
     }
-    Ok(trimmed)
+    if trimmed.chars().any(char::is_control) {
+        return Err("Skill name cannot contain control characters".into());
+    }
+    Ok(())
+}
+
+fn git_central_path(central_root: &Path, skill_id: &str) -> Result<PathBuf, String> {
+    let skill_id =
+        uuid::Uuid::parse_str(skill_id).map_err(|_| "Skill ID is invalid".to_string())?;
+    Ok(central_root.join(format!("git-{skill_id}")))
 }
 
 fn validate_git_source(source_url: &str, branch: &str) -> Result<(), String> {
@@ -240,9 +242,9 @@ fn path_key(path: &Path) -> String {
 }
 
 fn is_strict_descendant(path: &Path, root: &Path) -> bool {
-    let path = path_key(path);
-    let root = path_key(root);
-    path.starts_with(&format!("{root}{}", std::path::MAIN_SEPARATOR))
+    let path = path_key(path).replace('\\', "/");
+    let root = path_key(root).replace('\\', "/");
+    path.starts_with(&format!("{root}/"))
 }
 
 fn validate_sync_target(
@@ -277,7 +279,7 @@ fn validate_skill_payload(
     state: &SqliteDbState,
     payload: &CreateSkillPayload,
 ) -> Result<(), String> {
-    let name = validate_skill_name(&payload.name)?;
+    validate_skill_display_name(&payload.name)?;
     let source_type = payload.source_type.as_deref().unwrap_or("local");
     if !matches!(source_type, "local" | "git" | "central") {
         return Err("Skill source type must be local, git, or central".into());
@@ -298,7 +300,7 @@ fn validate_skill_payload(
         .filter(|path| !path.trim().is_empty())
         .ok_or("Target path is required for Git Skills")?;
     let central_root = resolve_existing_ancestors(&state.app_dir.join("skills"))?;
-    let central_path = central_root.join(name);
+    let central_path = central_root.join("git-pending-validation");
     validate_sync_target(state, Path::new(&shellexpand(target_path)), &central_path)?;
     Ok(())
 }
@@ -573,6 +575,14 @@ pub async fn delete_skill(
 }
 
 #[tauri::command]
+pub async fn delete_skills(
+    state: tauri::State<'_, SqliteDbState>,
+    ids: Vec<String>,
+) -> Result<Vec<String>, String> {
+    store::delete_skills(&state, &ids)
+}
+
+#[tauri::command]
 pub async fn sync_skill(
     state: tauri::State<'_, SqliteDbState>,
     id: String,
@@ -591,7 +601,7 @@ fn sync_skill_inner(
         return Err("Only Git skills can be synchronized".into());
     }
 
-    let skill_name = validate_skill_name(&skill.name)?;
+    validate_skill_display_name(&skill.name)?;
     let source_url = skill
         .source_url
         .as_deref()
@@ -600,12 +610,7 @@ fn sync_skill_inner(
     validate_git_source(source_url, branch)?;
     let central_root = resolve_existing_ancestors(&state.app_dir.join("skills"))?;
     let central_candidate = if skill.central_path.trim().is_empty() {
-        if skill.independent_copy {
-            let suffix = skill.id.chars().take(8).collect::<String>();
-            central_root.join(format!("{skill_name}-{suffix}"))
-        } else {
-            central_root.join(skill_name)
-        }
+        git_central_path(&central_root, &skill.id)?
     } else {
         PathBuf::from(&skill.central_path)
     };
@@ -713,11 +718,121 @@ fn evaluate_skill_health(skill: &Skill) -> (String, Option<String>) {
     ("ok".into(), None)
 }
 
+fn local_skill_package_root(skill: &Skill) -> Result<PathBuf, String> {
+    let central_path = skill.central_path.trim();
+    if central_path.is_empty() {
+        return Err("Skill package path is missing".into());
+    }
+    let source_root = skill
+        .source_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .ok_or("Skill source root is missing")?;
+    let source_relative_path = skill
+        .source_relative_path
+        .as_deref()
+        .map(str::trim)
+        .ok_or("Skill source relative path is missing")?;
+    let relative_path = Path::new(source_relative_path);
+    if relative_path.as_os_str().is_empty()
+        || relative_path.is_absolute()
+        || relative_path
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err("Skill source relative path is invalid".into());
+    }
+
+    let central_path = resolve_existing_ancestors(&PathBuf::from(shellexpand(central_path)))?;
+    let source_root = resolve_existing_ancestors(&PathBuf::from(shellexpand(source_root)))?;
+    let package_root = resolve_existing_ancestors(&source_root.join(relative_path))?;
+    if !is_strict_descendant(&package_root, &source_root) {
+        return Err("Skill package path must stay within its recorded source root".into());
+    }
+    if path_key(&central_path) != path_key(&package_root) {
+        return Err("Skill package path no longer matches its recorded source".into());
+    }
+    Ok(package_root)
+}
+
+fn missing_local_skill_can_remove_index(skill: &Skill) -> Result<bool, String> {
+    let package_root = local_skill_package_root(skill)?;
+    match std::fs::symlink_metadata(&package_root) {
+        Ok(metadata) if metadata.is_dir() => Ok(false),
+        Ok(_) => Err("Skill package path is not a directory".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(format!("Cannot verify Skill package path: {error}")),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SkillHealthUpdate {
+    skill: Skill,
+    remove_index: bool,
+}
+
+fn normalize_existing_skill_directory(path: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(shellexpand(path));
+    path.is_dir()
+        .then(|| resolve_existing_ancestors(&path).ok())
+        .flatten()
+}
+
+fn evaluate_skill_health_update(mut skill: Skill) -> SkillHealthUpdate {
+    if let Some(central_path) = normalize_existing_skill_directory(&skill.central_path) {
+        skill.central_path = central_path.to_string_lossy().to_string();
+    }
+
+    let (mut health, mut message) = evaluate_skill_health(&skill);
+    let source_identity = if matches!(skill.source_type.as_str(), "local" | "central") {
+        local_skill_package_root(&skill)
+    } else {
+        Ok(PathBuf::new())
+    };
+    if health != "ok" {
+        if let Err(error) = &source_identity {
+            health = "error".into();
+            message = Some(error.clone());
+        }
+    }
+    skill.source_health = health;
+    skill.health_message = message;
+
+    let remove_index = if matches!(skill.source_type.as_str(), "local" | "central")
+        && source_identity.is_ok()
+        && !Path::new(&skill.central_path).is_dir()
+    {
+        match missing_local_skill_can_remove_index(&skill) {
+            Ok(remove_index) => remove_index,
+            Err(message) => {
+                skill.source_health = "error".into();
+                skill.health_message = Some(message);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    skill.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
+    SkillHealthUpdate {
+        skill,
+        remove_index,
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillHealthCheckResult {
+    pub checked: Vec<Skill>,
+    pub removed_ids: Vec<String>,
+}
+
 #[tauri::command]
 pub async fn check_skill_health(
     state: tauri::State<'_, SqliteDbState>,
     ids: Vec<String>,
-) -> Result<Vec<Skill>, String> {
+) -> Result<SkillHealthCheckResult, String> {
     let skills = if ids.is_empty() {
         store::load_skill_list(&state)?
     } else {
@@ -727,24 +842,30 @@ pub async fn check_skill_health(
             })
             .collect::<Result<Vec<_>, _>>()?
     };
-    let checked = tokio::task::spawn_blocking(move || {
+    let updates = tokio::task::spawn_blocking(move || {
         skills
             .into_iter()
-            .map(|mut skill| {
-                let (health, message) = evaluate_skill_health(&skill);
-                skill.source_health = health;
-                skill.health_message = message;
-                skill.last_checked_at = Some(chrono::Utc::now().to_rfc3339());
-                skill
-            })
+            .map(evaluate_skill_health_update)
             .collect::<Vec<_>>()
     })
     .await
     .map_err(|error| error.to_string())?;
-    checked
+    let removed_ids = updates
+        .iter()
+        .filter(|update| update.remove_index)
+        .map(|update| update.skill.id.clone())
+        .collect::<Vec<_>>();
+    let checked = updates
         .into_iter()
-        .map(|skill| store::save_synced_skill(&state, &skill))
-        .collect()
+        .filter(|update| !update.remove_index)
+        .map(|update| update.skill)
+        .collect::<Vec<_>>();
+    let checked = store::save_skill_health_sync(&state, checked, &removed_ids)?;
+
+    Ok(SkillHealthCheckResult {
+        checked,
+        removed_ids,
+    })
 }
 
 fn shellexpand(path: &str) -> String {
@@ -800,7 +921,13 @@ fn save_skill_scan_preferences_inner(
     preferences: SkillScanPreferences,
 ) -> Result<SkillScanPreferences, String> {
     let preferences = SkillScanPreferences {
-        roots: clean_string_vec(preferences.roots),
+        roots: clean_string_vec(preferences.roots)
+            .into_iter()
+            .map(|root| {
+                normalize_skill_scan_root(&PathBuf::from(shellexpand(&root)))
+                    .map(|path| path.to_string_lossy().to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
     };
     let conn = state.conn.lock().map_err(|e| e.to_string())?;
     let value = serde_json::to_value(&preferences).map_err(|e| e.to_string())?;
@@ -820,6 +947,14 @@ fn default_skill_roots(state: &SqliteDbState) -> Vec<PathBuf> {
         roots.push(home.join(".codex").join("skills"));
     }
     roots
+}
+
+fn normalize_skill_scan_root(path: &Path) -> Result<PathBuf, String> {
+    let path = normalize_absolute_path(path)?;
+    match std::fs::canonicalize(&path) {
+        Ok(path) => normalize_absolute_path(&strip_windows_verbatim_prefix(&path)),
+        Err(_) => Ok(path),
+    }
 }
 
 fn parse_frontmatter_list(value: &str) -> Vec<String> {
@@ -897,12 +1032,42 @@ fn parse_skill_md(path: &Path) -> SkillFileMetadata {
     metadata
 }
 
+fn project_root_for_scanned_skill(scan_root: &Path, directory: &Path) -> Result<PathBuf, String> {
+    let scan_root = resolve_existing_ancestors(scan_root)?;
+    let directory = resolve_existing_ancestors(directory)?;
+    let relative_path = directory.strip_prefix(&scan_root).map_err(|_| {
+        format!(
+            "Skill is outside its scan root: {} (scan root: {})",
+            directory.display(),
+            scan_root.display()
+        )
+    })?;
+    let project_name = relative_path.components().next().ok_or_else(|| {
+        format!(
+            "Cannot determine a first-level project directory for Skill: {}",
+            directory.display()
+        )
+    })?;
+    if !matches!(project_name, std::path::Component::Normal(_)) {
+        return Err(format!(
+            "Cannot determine a first-level project directory for Skill: {}",
+            directory.display()
+        ));
+    }
+
+    Ok(scan_root.join(project_name.as_os_str()))
+}
+
 fn should_skip_skill_scan_directory(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
         "$recycle.bin"
             | "system volume information"
+            | "config.msi"
+            | "perflogs"
+            | "inteloptanedata"
+            | "codexsandboxoffline"
             | "windows"
             | "recovery"
             | "node_modules"
@@ -911,6 +1076,9 @@ fn should_skip_skill_scan_directory(name: &str) -> bool {
             | "build"
             | "out"
             | "coverage"
+            | ".cache"
+            | "tmp"
+            | "temp"
             | "vendor"
             | "hashicorp"
             | "program files"
@@ -1040,6 +1208,254 @@ fn collect_skill_directories(
     SkillTraversalStop::Complete
 }
 
+fn append_scanned_skill_directories(
+    directories: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+    discovered: Vec<PathBuf>,
+) -> bool {
+    let remaining = MAX_SKILL_SCAN_CANDIDATES.saturating_sub(directories.len());
+    let reached_limit = discovered.len() > remaining;
+    directories.extend(discovered.into_iter().take(remaining));
+    if reached_limit && warnings.len() < 100 {
+        warnings.push(format!(
+            "Stopped after finding {MAX_SKILL_SCAN_CANDIDATES} Skills; narrow the scan scope to search additional projects"
+        ));
+    }
+    reached_limit
+}
+
+fn is_user_level_skill_collection_root(root: &Path) -> bool {
+    let parts = root
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(value) => value.to_str().map(str::to_ascii_lowercase),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let Some(home_index) = parts
+        .iter()
+        .rposition(|part| matches!(part.as_str(), "users" | "home"))
+    else {
+        return false;
+    };
+    if home_index != 0 {
+        return false;
+    }
+    let Some((_, tail)) = parts[home_index + 1..].split_first() else {
+        return false;
+    };
+    if tail.len() < 2 {
+        return false;
+    }
+    let skills = &tail[tail.len() - 1];
+    let client = &tail[tail.len() - 2];
+    if skills != "skills"
+        || !matches!(
+            client.as_str(),
+            ".agents"
+                | ".claude"
+                | ".codex"
+                | ".cursor"
+                | ".wanlaicode"
+                | "wanlaicode"
+                | "opencode"
+        )
+    {
+        return false;
+    }
+
+    match &tail[..tail.len() - 2] {
+        [] => true,
+        [container] => matches!(container.as_str(), ".config" | "appdata" | "roaming"),
+        [first, second] => first == "appdata" && second == "roaming",
+        _ => false,
+    }
+}
+
+fn is_project_skill_collection_root(root: &Path) -> bool {
+    if !root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("skills"))
+    {
+        return false;
+    }
+
+    let Some(client_directory) = root.parent() else {
+        return false;
+    };
+    let Some(client_name) = client_directory.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if matches!(
+        client_name.to_ascii_lowercase().as_str(),
+        ".agents" | ".claude" | ".codex" | ".cursor" | ".wanlaicode" | ".opencode" | "wanlaicode"
+    ) {
+        return true;
+    }
+
+    client_name.eq_ignore_ascii_case("opencode")
+        && client_directory
+            .parent()
+            .and_then(|directory| directory.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(".config"))
+}
+
+fn project_root_for_direct_skill_collection(root: &Path) -> PathBuf {
+    if is_project_skill_collection_root(root) {
+        let client_directory = root
+            .parent()
+            .expect("known Skill collection has a client directory");
+        if client_directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("opencode"))
+        {
+            return client_directory
+                .parent()
+                .and_then(|directory| directory.parent())
+                .unwrap_or(root)
+                .to_path_buf();
+        }
+        return client_directory.parent().unwrap_or(root).to_path_buf();
+    }
+
+    // A direct root named `skills` is a container, not a project name. This
+    // also gives application and user-level collections a stable real parent.
+    if root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("skills"))
+    {
+        return root.parent().unwrap_or(root).to_path_buf();
+    }
+
+    root.to_path_buf()
+}
+
+fn skill_scan_root_kind(state: &SqliteDbState, root: &Path) -> SkillScanRootKind {
+    let is_default_root = default_skill_roots(state).iter().any(|default_root| {
+        normalize_skill_scan_root(default_root)
+            .is_ok_and(|default_root| path_key(&default_root) == path_key(root))
+    });
+    if is_default_root
+        || is_project_skill_collection_root(root)
+        || is_user_level_skill_collection_root(root)
+    {
+        SkillScanRootKind::DirectSkillCollection
+    } else {
+        SkillScanRootKind::ProjectCollection
+    }
+}
+
+fn should_skip_scan_root_project_directory(name: &str) -> bool {
+    name.starts_with('.') || should_skip_skill_scan_directory(name)
+}
+
+fn collect_scanned_skill_directories(
+    scan_root: &Path,
+    kind: SkillScanRootKind,
+    visited: &mut HashSet<PathBuf>,
+    directories: &mut Vec<PathBuf>,
+    warnings: &mut Vec<String>,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(&Path),
+) -> SkillTraversalStop {
+    if kind == SkillScanRootKind::DirectSkillCollection {
+        let mut discovered = Vec::new();
+        let stop = collect_skill_directories(
+            scan_root,
+            visited,
+            &mut discovered,
+            warnings,
+            0,
+            cancelled,
+            progress,
+        );
+        if append_scanned_skill_directories(directories, warnings, discovered) {
+            return SkillTraversalStop::CandidateLimit;
+        }
+        return stop;
+    }
+
+    let projects = match std::fs::read_dir(scan_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            if warnings.len() < 100 {
+                warnings.push(format!(
+                    "Cannot read scan root {}: {error}",
+                    scan_root.display()
+                ));
+            }
+            return SkillTraversalStop::Complete;
+        }
+    };
+    for entry in projects.flatten() {
+        if cancelled() {
+            return SkillTraversalStop::Cancelled;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if should_skip_scan_root_project_directory(&name) {
+            continue;
+        }
+        let project_root = entry.path();
+        if is_directory_link(&project_root, file_type.is_symlink()) {
+            continue;
+        }
+        if project_root.join("SKILL.md").is_file() && warnings.len() < 100 {
+            warnings.push(format!(
+                "Ignored root-level SKILL.md in project {}; package directories must be below the project root",
+                project_root.display()
+            ));
+        }
+        let mut discovered = Vec::new();
+        let stop = collect_skill_directories(
+            &project_root,
+            visited,
+            &mut discovered,
+            warnings,
+            0,
+            cancelled,
+            progress,
+        );
+        if append_scanned_skill_directories(directories, warnings, discovered) {
+            return SkillTraversalStop::CandidateLimit;
+        }
+        if stop != SkillTraversalStop::Complete {
+            return stop;
+        }
+    }
+    SkillTraversalStop::Complete
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedSkill {
+    pub skill_id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub skill_name: String,
+    pub skill_path: String,
+    pub skill_file_path: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillScanProject {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub skills: Vec<ScannedSkill>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SkillScanCandidate {
     pub name: String,
@@ -1054,6 +1470,7 @@ pub struct SkillScanCandidate {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SkillScanResult {
+    pub projects: Vec<SkillScanProject>,
     pub candidates: Vec<SkillScanCandidate>,
     pub warnings: Vec<String>,
     pub roots: Vec<String>,
@@ -1075,7 +1492,7 @@ pub struct SkillPathInspection {
 }
 
 fn inspect_skill_path_inner(path: &Path) -> Result<SkillPathInspection, String> {
-    let path = std::fs::canonicalize(path)
+    let path = resolve_existing_ancestors(path)
         .map_err(|error| format!("Cannot access Skill path {}: {error}", path.display()))?;
     let directory = if path.is_dir() {
         path
@@ -1137,19 +1554,24 @@ fn inspect_skill_path_inner(path: &Path) -> Result<SkillPathInspection, String> 
 
 fn configured_skill_roots(state: &SqliteDbState) -> Result<Vec<PathBuf>, String> {
     let configured_roots = load_skill_scan_preferences(state)?.roots;
-    Ok(if configured_roots.is_empty() {
+    let roots = if configured_roots.is_empty() {
         default_skill_roots(state)
     } else {
         configured_roots
             .into_iter()
             .map(|root| PathBuf::from(shellexpand(&root)))
             .collect()
-    })
+    };
+    roots
+        .into_iter()
+        .map(|root| normalize_skill_scan_root(&root))
+        .collect()
 }
 
 fn skill_scan_roots(state: &SqliteDbState, scope: &SkillScanScope) -> Result<Vec<PathBuf>, String> {
-    let mut roots = match scope.mode.as_str() {
-        "configured" => configured_skill_roots(state)?,
+    match scope.mode.as_str() {
+        "configured" => configured_skill_roots(state),
+        "allProjects" => Ok(local_fixed_drive_roots()),
         "selectedRoots" => {
             if scope.roots.is_empty() {
                 return Err("Select at least one scan directory".into());
@@ -1159,137 +1581,286 @@ fn skill_scan_roots(state: &SqliteDbState, scope: &SkillScanScope) -> Result<Vec
                 .iter()
                 .map(|root| {
                     let path = PathBuf::from(shellexpand(root));
-                    if !path.is_absolute() {
-                        return Err(format!(
-                            "Scan directory must be absolute: {}",
-                            path.display()
-                        ));
+                    let path = normalize_skill_scan_root(&path)?;
+                    if !path.is_dir() {
+                        return Err(format!("Cannot access scan directory {}", path.display()));
                     }
-                    std::fs::canonicalize(&path).map_err(|error| {
-                        format!("Cannot access scan directory {}: {error}", path.display())
-                    })
+                    Ok(path)
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect()
         }
-        "allProjects" => configured_skill_roots(state)?,
-        _ => return Err("Invalid Skill scan scope".into()),
-    };
-    if scope.mode == "allProjects" {
-        for root in local_fixed_drive_roots() {
-            if !roots
-                .iter()
-                .any(|configured| path_key(configured) == path_key(&root))
-            {
-                roots.push(root);
-            }
-        }
+        _ => Err("Invalid Skill scan scope".into()),
     }
-    Ok(roots)
 }
 
-fn build_skill_scan_inventory_from_parts(
+fn scan_root_for_scanned_skill(
+    roots: &[SkillScanRoot],
+    directory: &Path,
+) -> Result<SkillScanRoot, String> {
+    roots
+        .iter()
+        .filter(|root| is_strict_descendant(directory, &root.path))
+        .max_by_key(|root| root.path.components().count())
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Scanned Skill is outside the selected scan scope: {}",
+                directory.display()
+            )
+        })
+}
+
+fn skill_matches_scanned_path(
+    skill: &Skill,
+    directory: &Path,
+    source_root: &str,
+    source_relative_path: &str,
+) -> bool {
+    path_key(Path::new(&skill.central_path)) == path_key(directory)
+        || (skill
+            .source_root
+            .as_ref()
+            .is_some_and(|root| path_key(Path::new(root)) == path_key(Path::new(source_root)))
+            && skill.source_relative_path.as_deref() == Some(source_relative_path))
+}
+
+fn source_root_for_scanned_skill(
+    scan_root: &SkillScanRoot,
+    directory: &Path,
+) -> Result<PathBuf, String> {
+    match scan_root.kind {
+        SkillScanRootKind::DirectSkillCollection => {
+            let root = resolve_existing_ancestors(&scan_root.path)?;
+            resolve_existing_ancestors(&project_root_for_direct_skill_collection(&root))
+        }
+        SkillScanRootKind::ProjectCollection => {
+            project_root_for_scanned_skill(&scan_root.path, directory)
+        }
+    }
+}
+
+fn skill_scan_roots_with_kind(state: &SqliteDbState, roots: Vec<PathBuf>) -> Vec<SkillScanRoot> {
+    roots
+        .into_iter()
+        .map(|path| SkillScanRoot {
+            kind: skill_scan_root_kind(state, &path),
+            path,
+        })
+        .collect()
+}
+
+fn build_skill_scan_inventory_from_roots(
     existing: Vec<Skill>,
-    roots: Vec<PathBuf>,
+    roots: Vec<SkillScanRoot>,
     directories: Vec<PathBuf>,
     mut warnings: Vec<String>,
     scanned_directories: usize,
     complete: bool,
 ) -> Result<SkillScanResult, String> {
     let mut candidates = Vec::new();
-    for dir in directories {
+    let mut seen_paths = HashSet::new();
+    for directory in directories {
+        let dir = resolve_existing_ancestors(&directory)?;
+        if !seen_paths.insert(path_key(&dir)) {
+            continue;
+        }
         let metadata = parse_skill_md(&dir.join("SKILL.md"));
-        let fallback_name = dir
+        let skill_name = dir
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_string();
-        let name = metadata.name.unwrap_or(fallback_name);
-        if name.is_empty() {
+        if skill_name.is_empty() {
             if warnings.len() < 100 {
-                warnings.push(format!("Ignored unnamed Skill at {}", dir.display()));
+                warnings.push(format!(
+                    "Ignored unnamed Skill directory at {}",
+                    dir.display()
+                ));
             }
             continue;
         }
-        let source_root = roots
-            .iter()
-            .filter(|root| dir.starts_with(root))
-            .max_by_key(|root| root.components().count())
-            .map(|root| root.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let source_relative_path = Path::new(&source_root)
-            .strip_prefix(Path::new(&source_root))
-            .ok()
-            .and_then(|_| dir.strip_prefix(&source_root).ok())
+        let scan_root = scan_root_for_scanned_skill(&roots, &dir)?;
+        let source_root = source_root_for_scanned_skill(&scan_root, &dir)?;
+        let source_relative_path = dir
+            .strip_prefix(&source_root)
             .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+            .map_err(|_| format!("Skill is outside its project root: {}", dir.display()))?;
+        let source_root = source_root.to_string_lossy().to_string();
         let existing_at_path = existing.iter().find(|skill| {
-            skill
-                .central_path
-                .eq_ignore_ascii_case(&dir.to_string_lossy())
-                || (skill.source_root.as_deref() == Some(&source_root)
-                    && skill.source_relative_path.as_deref() == Some(&source_relative_path))
+            skill_matches_scanned_path(skill, &dir, &source_root, &source_relative_path)
         });
-        let name_conflict = existing
-            .iter()
-            .any(|skill| skill.name.eq_ignore_ascii_case(&name));
         let status = if existing_at_path.is_some() {
             "managed"
-        } else if name_conflict {
-            "name_conflict"
         } else {
             "new"
         };
-        let message = match status {
-            "managed" => Some("Already managed".into()),
-            "name_conflict" => Some("Another managed Skill uses this name".into()),
-            _ => None,
-        };
         candidates.push(SkillScanCandidate {
-            name,
+            name: skill_name,
             description: metadata.description,
             tags: metadata.tags,
             absolute_path: dir.to_string_lossy().to_string(),
             source_root,
             source_relative_path,
             status: status.into(),
-            message,
+            message: (status == "managed").then(|| "Already managed".into()),
         });
     }
 
-    let mut paths_by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        paths_by_name
-            .entry(candidate.name.to_lowercase())
-            .or_default()
-            .push(index);
-    }
-    for indexes in paths_by_name
-        .into_values()
-        .filter(|indexes| indexes.len() > 1)
-    {
-        for index in indexes {
-            if candidates[index].status == "new" {
-                candidates[index].status = "duplicate".into();
-                candidates[index].message = Some("Another scanned Skill uses this name".into());
-            }
-        }
-    }
     candidates.sort_by(|left, right| {
         left.name
             .to_lowercase()
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.absolute_path.cmp(&right.absolute_path))
     });
+    let projects = group_scanned_skills_by_project(&roots, &candidates);
     Ok(SkillScanResult {
+        projects,
         candidates,
         warnings,
         roots: roots
             .into_iter()
-            .map(|root| root.to_string_lossy().to_string())
+            .map(|root| root.path.to_string_lossy().to_string())
             .collect(),
         scanned_directories,
         complete,
     })
+}
+
+fn group_scanned_skills_by_project(
+    roots: &[SkillScanRoot],
+    candidates: &[SkillScanCandidate],
+) -> Vec<SkillScanProject> {
+    let mut projects = HashMap::<String, SkillScanProject>::new();
+
+    for root in roots {
+        let project_paths = match root.kind {
+            SkillScanRootKind::DirectSkillCollection => {
+                match resolve_existing_ancestors(&project_root_for_direct_skill_collection(
+                    &root.path,
+                )) {
+                    Ok(project_path) => vec![project_path],
+                    Err(_) => Vec::new(),
+                }
+            }
+            SkillScanRootKind::ProjectCollection => std::fs::read_dir(&root.path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    let file_type = entry.file_type().ok()?;
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !file_type.is_dir()
+                        || should_skip_scan_root_project_directory(&name)
+                        || is_directory_link(&entry.path(), file_type.is_symlink())
+                    {
+                        return None;
+                    }
+                    resolve_existing_ancestors(&entry.path()).ok()
+                })
+                .collect(),
+        };
+
+        for project_path in project_paths {
+            let project_id = path_key(&project_path);
+            let project_name = project_path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| project_path.to_string_lossy().to_string());
+            projects
+                .entry(project_id.clone())
+                .or_insert(SkillScanProject {
+                    project_id,
+                    project_name,
+                    project_path: project_path.to_string_lossy().to_string(),
+                    skills: Vec::new(),
+                });
+        }
+    }
+
+    for candidate in candidates {
+        let project_path = candidate.source_root.clone();
+        let project_id = path_key(Path::new(&project_path));
+        let project_name = Path::new(&project_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&project_path)
+            .to_string();
+        let skill_path = candidate.absolute_path.clone();
+        let skill_name = Path::new(&skill_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&candidate.name)
+            .to_string();
+        let project = projects
+            .entry(project_id.clone())
+            .or_insert_with(|| SkillScanProject {
+                project_id: project_id.clone(),
+                project_name,
+                project_path: project_path.clone(),
+                skills: Vec::new(),
+            });
+        let skill_id = path_key(Path::new(&skill_path));
+        if project
+            .skills
+            .iter()
+            .all(|existing| path_key(Path::new(&existing.skill_path)) != skill_id)
+        {
+            project.skills.push(ScannedSkill {
+                skill_id,
+                project_id,
+                project_name: project.project_name.clone(),
+                project_path,
+                skill_name,
+                skill_file_path: Path::new(&skill_path)
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .to_string(),
+                skill_path,
+            });
+        }
+    }
+
+    let mut projects = projects.into_values().collect::<Vec<_>>();
+    for project in &mut projects {
+        project.skills.sort_by(|left, right| {
+            left.skill_name
+                .to_lowercase()
+                .cmp(&right.skill_name.to_lowercase())
+                .then_with(|| left.skill_path.cmp(&right.skill_path))
+        });
+    }
+    projects.sort_by(|left, right| {
+        left.project_name
+            .to_lowercase()
+            .cmp(&right.project_name.to_lowercase())
+            .then_with(|| left.project_id.cmp(&right.project_id))
+    });
+    projects
+}
+
+#[cfg(test)]
+fn build_skill_scan_inventory_from_parts(
+    existing: Vec<Skill>,
+    roots: Vec<PathBuf>,
+    directories: Vec<PathBuf>,
+    warnings: Vec<String>,
+    scanned_directories: usize,
+    complete: bool,
+) -> Result<SkillScanResult, String> {
+    build_skill_scan_inventory_from_roots(
+        existing,
+        roots
+            .into_iter()
+            .map(|path| SkillScanRoot {
+                path,
+                kind: SkillScanRootKind::ProjectCollection,
+            })
+            .collect(),
+        directories,
+        warnings,
+        scanned_directories,
+        complete,
+    )
 }
 
 #[tauri::command]
@@ -1333,6 +1904,71 @@ pub async fn inspect_skill_path(path: String) -> Result<SkillPathInspection, Str
     inspect_skill_path_inner(Path::new(&path))
 }
 
+fn open_scanned_skill_directory(path: &Path, reveal: bool) -> Result<(), String> {
+    let path = std::fs::canonicalize(path)
+        .map_err(|error| format!("Cannot access directory {}: {error}", path.display()))?;
+    if !path.is_dir() {
+        return Err(format!("Path is not a directory: {}", path.display()));
+    }
+    log::debug!("正在打开 Skill 目录 {}", path.display());
+
+    #[cfg(windows)]
+    {
+        let mut command = std::process::Command::new("explorer.exe");
+        if reveal {
+            command.arg(format!("/select,{}", path.to_string_lossy()));
+        } else {
+            command.arg(&path);
+        }
+        command
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Unable to open directory: {}", error.kind()))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        if reveal {
+            command.arg("-R");
+        }
+        return command
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Unable to open directory: {}", error.kind()));
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let target = if reveal {
+            path.parent().unwrap_or(&path)
+        } else {
+            &path
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| format!("Unable to open directory: {}", error.kind()))
+    }
+}
+
+#[tauri::command]
+pub async fn open_scanned_skill_location(path: String, reveal: bool) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Skill directory path is required".into());
+    }
+    let path = Path::new(&path);
+    if !path.is_absolute() {
+        return Err(format!(
+            "Skill directory path must be absolute: {}",
+            path.display()
+        ));
+    }
+    open_scanned_skill_directory(path, reveal)
+}
+
 #[tauri::command]
 pub async fn preview_skill_import(
     state: tauri::State<'_, SqliteDbState>,
@@ -1341,22 +1977,16 @@ pub async fn preview_skill_import(
     let payloads: Vec<CreateSkillPayload> =
         serde_json::from_str(&json).map_err(|error| error.to_string())?;
     let existing_skills = store::load_skill_list(&state)?;
-    let existing: HashSet<String> = existing_skills
-        .iter()
-        .map(|skill| skill.name.trim().to_ascii_lowercase())
-        .collect();
     let existing_paths: HashSet<String> = existing_skills
         .iter()
         .filter_map(|skill| normalized_skill_path(Some(&skill.central_path)))
         .collect();
-    let mut seen = HashSet::new();
     let mut seen_paths = HashSet::new();
     let items = payloads
         .iter()
         .enumerate()
         .map(|(index, payload)| {
             let name = payload.name.trim();
-            let normalized = name.to_ascii_lowercase();
             let source_type = payload.source_type.as_deref().unwrap_or("local");
             let path = normalized_skill_path(payload.central_path.as_deref());
             let (status, message) = if name.is_empty() {
@@ -1366,25 +1996,21 @@ pub async fn preview_skill_import(
                     "invalid",
                     Some("Skill source type must be local, git, or central".into()),
                 )
-            } else if path.as_ref().is_some_and(|path| existing_paths.contains(path)) {
+            } else if path
+                .as_ref()
+                .is_some_and(|path| existing_paths.contains(path))
+            {
                 (
                     "duplicate",
                     Some("A managed Skill already uses this directory".into()),
                 )
-            } else if path.as_ref().is_some_and(|path| !seen_paths.insert(path.clone())) {
+            } else if path
+                .as_ref()
+                .is_some_and(|path| !seen_paths.insert(path.clone()))
+            {
                 (
                     "duplicate",
                     Some("Another item in this file uses this directory".into()),
-                )
-            } else if existing.contains(&normalized) && !payload.independent_copy.unwrap_or(false) {
-                (
-                    "duplicate",
-                    Some("A managed Skill already uses this name; mark it as an independent copy to import both".into()),
-                )
-            } else if !seen.insert(normalized.clone()) && !payload.independent_copy.unwrap_or(false) {
-                (
-                    "duplicate",
-                    Some("Another item in this file uses this name".into()),
                 )
             } else {
                 ("new", None)
@@ -1415,20 +2041,15 @@ pub async fn preview_skill_import(
     })
 }
 
-fn import_skill_payloads_transactional(
+fn validate_skill_import_payloads(
     state: &SqliteDbState,
-    payloads: Vec<CreateSkillPayload>,
-) -> Result<Vec<Skill>, String> {
-    let mut names: HashSet<String> = store::load_skill_list(state)?
-        .into_iter()
-        .map(|skill| skill.name.trim().to_ascii_lowercase())
-        .collect();
+    payloads: &[CreateSkillPayload],
+) -> Result<(), String> {
     let mut paths: HashSet<String> = store::load_skill_list(state)?
         .into_iter()
         .filter_map(|skill| normalized_skill_path(Some(&skill.central_path)))
         .collect();
-    for payload in &payloads {
-        let name = payload.name.trim();
+    for payload in payloads {
         validate_skill_payload(state, payload)?;
         if let Some(path) = normalized_skill_path(payload.central_path.as_deref()) {
             if !paths.insert(path) {
@@ -1438,11 +2059,15 @@ fn import_skill_payloads_transactional(
                 ));
             }
         }
-        let duplicate_name = !names.insert(name.to_ascii_lowercase());
-        if duplicate_name && !payload.independent_copy.unwrap_or(false) {
-            return Err(format!("Skill name already exists: {name}"));
-        }
     }
+    Ok(())
+}
+
+fn import_skill_payloads_transactional(
+    state: &SqliteDbState,
+    payloads: Vec<CreateSkillPayload>,
+) -> Result<Vec<Skill>, String> {
+    validate_skill_import_payloads(state, &payloads)?;
     let conn = state.conn.lock().map_err(|error| error.to_string())?;
     let tx = conn
         .unchecked_transaction()
@@ -1495,7 +2120,8 @@ pub async fn scan_skill_inventory(
 ) -> Result<SkillScanResult, String> {
     let existing = store::load_skill_list(&state)?;
     let roots = skill_scan_roots(&state, &scope)?;
-    let worker_roots = roots.clone();
+    let scan_roots = skill_scan_roots_with_kind(&state, roots);
+    let worker_roots = scan_roots.clone();
     let token = control.start(&scan_id)?;
     let worker_id = scan_id.clone();
     let worker_app = app.clone();
@@ -1506,7 +2132,7 @@ pub async fn scan_skill_inventory(
         let mut scanned = 0usize;
         let mut progress = |path: &Path| {
             scanned += 1;
-            if scanned == 1 || scanned % 20 == 0 {
+            if scanned == 1 || scanned.is_multiple_of(20) {
                 crate::scan::emit_progress(
                     &worker_app,
                     &worker_id,
@@ -1523,24 +2149,27 @@ pub async fn scan_skill_inventory(
                 stop = SkillTraversalStop::Cancelled;
                 break;
             }
-            if !root.is_dir() {
+            if !root.path.is_dir() {
+                if warnings.len() < 100 {
+                    warnings.push(format!("Cannot access scan root {}", root.path.display()));
+                }
                 continue;
             }
-            if root.join("SKILL.md").is_file() {
+            if root.path.join("SKILL.md").is_file() {
                 if warnings.len() < 100 {
                     warnings.push(format!(
                         "Ignored root-level SKILL.md in {}; put the Skill in a subdirectory",
-                        root.display()
+                        root.path.display()
                     ));
                 }
                 continue;
             }
-            stop = collect_skill_directories(
-                root,
+            stop = collect_scanned_skill_directories(
+                &root.path,
+                root.kind,
                 &mut visited,
                 &mut directories,
                 &mut warnings,
-                0,
                 &|| token.load(Ordering::Relaxed),
                 &mut progress,
             );
@@ -1557,9 +2186,9 @@ pub async fn scan_skill_inventory(
     if stop == SkillTraversalStop::Cancelled {
         return Err("Scan cancelled".into());
     }
-    build_skill_scan_inventory_from_parts(
+    build_skill_scan_inventory_from_roots(
         existing,
-        roots,
+        scan_roots,
         directories,
         warnings,
         scanned_directories,
@@ -1581,19 +2210,17 @@ fn adopt_scanned_skills_inner(
     state: &SqliteDbState,
     paths: Vec<String>,
     scope: SkillScanScope,
-    independent_paths: Vec<String>,
+    _independent_paths: Vec<String>,
 ) -> Result<Vec<Skill>, String> {
     let existing = store::load_skill_list(state)?;
-    let roots = skill_scan_roots(state, &scope)?;
-    let canonical_roots = roots
-        .iter()
-        .filter_map(|root| std::fs::canonicalize(root).ok())
-        .collect::<Vec<_>>();
-    let independent_path_keys = independent_paths
+    let scan_roots = skill_scan_roots_with_kind(state, skill_scan_roots(state, &scope)?)
         .into_iter()
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .map(|path| path_key(&path))
-        .collect::<HashSet<_>>();
+        .filter_map(|root| {
+            std::fs::canonicalize(&root.path)
+                .ok()
+                .map(|path| SkillScanRoot { path, ..root })
+        })
+        .collect::<Vec<_>>();
     let mut seen = HashSet::new();
     let mut directories = Vec::new();
     for path in paths {
@@ -1605,73 +2232,167 @@ fn adopt_scanned_skills_inner(
                 directory.display()
             ));
         }
-        if !canonical_roots
-            .iter()
-            .any(|root| is_strict_descendant(&directory, root))
-        {
-            return Err(format!(
-                "Scanned Skill is outside the selected scan scope: {}",
-                directory.display()
-            ));
-        }
+        let _scan_root = scan_root_for_scanned_skill(&scan_roots, &directory)?;
         if seen.insert(path_key(&directory)) {
             directories.push(directory);
         }
     }
-    let scan =
-        build_skill_scan_inventory_from_parts(existing, roots, directories, Vec::new(), 0, true)?;
-    let payloads = scan
-        .candidates
-        .into_iter()
-        .filter_map(|candidate| {
-            let independent_copy = candidate.status == "name_conflict"
-                && independent_path_keys.contains(&path_key(Path::new(&candidate.absolute_path)));
-            if candidate.status != "new" && !independent_copy {
-                return None;
-            }
-            Some(CreateSkillPayload {
-                name: candidate.name,
-                description: candidate.description,
-                source_type: Some("central".into()),
-                source_url: None,
-                source_branch: None,
-                central_path: Some(candidate.absolute_path.clone()),
-                target_path: Some(candidate.absolute_path),
-                tags: Some(candidate.tags),
-                notes: None,
-                source_root: Some(candidate.source_root),
-                source_relative_path: Some(candidate.source_relative_path),
-                source_health: Some("ok".into()),
-                last_scanned_at: Some(chrono::Utc::now().to_rfc3339()),
-                independent_copy: Some(independent_copy),
-            })
-        })
-        .collect();
-    import_skill_payloads_transactional(state, payloads)
+    let scan = build_skill_scan_inventory_from_roots(
+        existing.clone(),
+        scan_roots,
+        directories,
+        Vec::new(),
+        0,
+        true,
+    )?;
+    let mut managed_updates = Vec::new();
+    let mut payloads = Vec::new();
+    for candidate in scan.candidates {
+        if candidate.status == "managed" {
+            let existing_skill = existing
+                .iter()
+                .find(|skill| {
+                    skill_matches_scanned_path(
+                        skill,
+                        Path::new(&candidate.absolute_path),
+                        &candidate.source_root,
+                        &candidate.source_relative_path,
+                    )
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Managed Skill disappeared before its project metadata could be updated: {}",
+                        candidate.absolute_path
+                    )
+                })?;
+            managed_updates.push((
+                existing_skill.clone(),
+                candidate.source_root,
+                candidate.source_relative_path,
+            ));
+            continue;
+        }
+
+        if candidate.status != "new" {
+            continue;
+        }
+        payloads.push(CreateSkillPayload {
+            name: candidate.name,
+            description: candidate.description,
+            source_type: Some("central".into()),
+            source_url: None,
+            source_branch: None,
+            central_path: Some(candidate.absolute_path.clone()),
+            target_path: Some(candidate.absolute_path),
+            tags: Some(candidate.tags),
+            notes: None,
+            source_root: Some(candidate.source_root),
+            source_relative_path: Some(candidate.source_relative_path),
+            source_health: Some("ok".into()),
+            last_scanned_at: Some(chrono::Utc::now().to_rfc3339()),
+            independent_copy: Some(false),
+        });
+    }
+
+    validate_skill_import_payloads(state, &payloads)?;
+    let conn = state.conn.lock().map_err(|error| error.to_string())?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    let mut adopted = Vec::new();
+    for (skill, source_root, source_relative_path) in managed_updates {
+        adopted.push(store::update_scanned_skill_source_with_conn(
+            &tx,
+            &skill,
+            source_root,
+            source_relative_path,
+        )?);
+    }
+    for payload in payloads {
+        adopted.push(store::create_skill_with_conn(&tx, payload)?);
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(adopted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         adopt_scanned_skills_inner, build_skill_scan_inventory_from_parts,
+        build_skill_scan_inventory_from_roots, collect_scanned_skill_directories,
         collect_skill_directories, collect_skill_package_entries, evaluate_skill_health,
-        import_skill_payloads_transactional, inspect_skill_path_inner, is_editable_text_file,
-        is_strict_descendant, package_file_path, path_key, replace_managed_directory, run_git,
-        should_skip_skill_scan_directory, skill_scan_roots, strip_windows_verbatim_prefix,
-        sync_skill_inner, validate_git_source, validate_skill_name, validate_sync_target, Skill,
-        SkillScanScope, MANAGED_TARGET_MARKER, MAX_SKILL_SCAN_CANDIDATES,
+        evaluate_skill_health_update, git_central_path, import_skill_payloads_transactional,
+        inspect_skill_path_inner, is_editable_text_file, is_strict_descendant, package_file_path,
+        path_key, replace_managed_directory, run_git, should_skip_skill_scan_directory,
+        skill_scan_roots, strip_windows_verbatim_prefix, sync_skill_inner, validate_git_source,
+        validate_skill_display_name, validate_skill_payload, validate_sync_target, Skill,
+        SkillScanRoot, SkillScanRootKind, SkillScanScope, MANAGED_TARGET_MARKER,
+        MAX_SKILL_SCAN_CANDIDATES,
     };
     use crate::db::SqliteDbState;
+    use crate::scan::local_fixed_drive_roots;
     use crate::skills::{store, types::CreateSkillPayload};
     use std::collections::HashSet;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
-    fn skill_names_cannot_escape_the_central_directory() {
-        assert!(validate_skill_name("safe-skill").is_ok());
-        assert!(validate_skill_name("../outside").is_err());
-        assert!(validate_skill_name("C:\\outside").is_err());
-        assert!(validate_skill_name("CON").is_err());
+    fn skill_display_names_allow_text_but_reject_empty_or_control_characters() {
+        assert!(validate_skill_display_name("Code Review / API: Security").is_ok());
+        assert!(validate_skill_display_name("  localized Skill 名称  ").is_ok());
+        assert!(validate_skill_display_name(" ").is_err());
+        assert!(validate_skill_display_name("invalid\u{0000}name").is_err());
+    }
+
+    #[test]
+    fn git_payloads_allow_display_names_with_directory_characters() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-display-name-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = root.join("app");
+        let target_root = root.join("workspace").join(".agents").join("skills");
+        std::fs::create_dir_all(&target_root).unwrap();
+        let state = SqliteDbState::new(&app_dir).unwrap();
+        super::save_skill_scan_preferences_inner(
+            &state,
+            super::SkillScanPreferences {
+                roots: vec![target_root.to_string_lossy().to_string()],
+            },
+        )
+        .unwrap();
+
+        assert!(validate_skill_payload(
+            &state,
+            &CreateSkillPayload {
+                name: "Code Review / API: Security".into(),
+                source_type: Some("git".into()),
+                source_url: Some("https://github.com/example/code-review.git".into()),
+                source_branch: Some("main".into()),
+                target_path: Some(
+                    target_root
+                        .join("code-review")
+                        .to_string_lossy()
+                        .to_string()
+                ),
+                ..Default::default()
+            },
+        )
+        .is_ok());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_central_directories_use_the_skill_id() {
+        let central_root = Path::new("C:\\agent-toolbox\\skills");
+        let skill_id = "9387f77e-f05f-49fd-8742-4f167e7a20e7";
+
+        assert_eq!(
+            git_central_path(central_root, skill_id).unwrap(),
+            central_root.join(format!("git-{skill_id}"))
+        );
+        assert!(git_central_path(central_root, "not-a-skill-id").is_err());
     }
 
     #[test]
@@ -1874,7 +2595,7 @@ mod tests {
     }
 
     #[test]
-    fn scanned_name_conflicts_can_be_adopted_only_as_independent_copies() {
+    fn scanned_same_named_skills_at_distinct_paths_remain_adoptable() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-skill-name-conflict-{}",
             uuid::Uuid::new_v4()
@@ -1900,18 +2621,19 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(result.candidates[0].status, "name_conflict");
+        assert_eq!(result.candidates[0].status, "new");
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn selected_project_scan_adopts_same_name_as_an_independent_copy() {
+    fn selected_project_scan_adopts_same_named_skill_at_a_distinct_path() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-selected-project-adopt-{}",
             uuid::Uuid::new_v4()
         ));
         let app_dir = root.join("app");
-        let project_root = root.join("project");
+        let collection_root = root.join("collection");
+        let project_root = collection_root.join("project");
         let existing_path = root.join("already-managed");
         let scanned_path = project_root
             .join(".agents")
@@ -1937,35 +2659,124 @@ mod tests {
         .unwrap();
         let scope = SkillScanScope {
             mode: "selectedRoots".into(),
-            roots: vec![project_root.to_string_lossy().to_string()],
+            roots: vec![collection_root.to_string_lossy().to_string()],
         };
         let selected_path = scanned_path.to_string_lossy().to_string();
 
-        let skipped = adopt_scanned_skills_inner(
-            &state,
-            vec![selected_path.clone()],
-            scope.clone(),
-            Vec::new(),
-        )
-        .unwrap();
-        assert!(skipped.is_empty());
-
-        let adopted = adopt_scanned_skills_inner(
-            &state,
-            vec![selected_path.clone()],
-            scope,
-            vec![selected_path],
-        )
-        .unwrap();
+        let adopted =
+            adopt_scanned_skills_inner(&state, vec![selected_path], scope, Vec::new()).unwrap();
         assert_eq!(adopted.len(), 1);
-        assert!(adopted[0].independent_copy);
+        assert!(!adopted[0].independent_copy);
         assert_eq!(
             path_key(Path::new(&adopted[0].central_path)),
             path_key(&scanned_path)
         );
+        assert_eq!(
+            path_key(Path::new(adopted[0].source_root.as_deref().unwrap())),
+            path_key(&project_root)
+        );
+        assert_eq!(
+            adopted[0].source_relative_path.as_deref(),
+            Some(".agents/skills/project-review")
+        );
+        assert_eq!(evaluate_skill_health(&adopted[0]), ("ok".into(), None));
         assert_eq!(store::load_skill_list(&state).unwrap().len(), 2);
 
         drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn selected_project_scan_updates_managed_skill_project_metadata_without_copying() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-managed-project-adopt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = root.join("app");
+        let collection_root = root.join("collection");
+        let project_root = collection_root.join("project");
+        let scanned_path = project_root.join(".cursor").join("skills").join("review");
+        std::fs::create_dir_all(&scanned_path).unwrap();
+        std::fs::write(scanned_path.join("SKILL.md"), "---\nname: review\n---").unwrap();
+
+        let state = SqliteDbState::new(&app_dir).unwrap();
+        let managed = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "review".into(),
+                source_type: Some("central".into()),
+                central_path: Some(scanned_path.to_string_lossy().to_string()),
+                target_path: Some(scanned_path.to_string_lossy().to_string()),
+                source_root: Some(root.to_string_lossy().to_string()),
+                source_relative_path: Some("legacy/review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let scope = SkillScanScope {
+            mode: "selectedRoots".into(),
+            roots: vec![collection_root.to_string_lossy().to_string()],
+        };
+
+        let adopted = adopt_scanned_skills_inner(
+            &state,
+            vec![scanned_path.to_string_lossy().to_string()],
+            scope,
+            Vec::new(),
+        )
+        .unwrap();
+        let project_root = std::fs::canonicalize(project_root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].id, managed.id);
+        assert_eq!(adopted[0].central_path, managed.central_path);
+        assert_eq!(adopted[0].target_path, managed.target_path);
+        assert_eq!(
+            adopted[0]
+                .source_root
+                .as_deref()
+                .map(|path| path_key(Path::new(path))),
+            Some(path_key(Path::new(&project_root)))
+        );
+        assert_eq!(
+            adopted[0].source_relative_path.as_deref(),
+            Some(".cursor/skills/review")
+        );
+        assert!(scanned_path.join("SKILL.md").is_file());
+        assert_eq!(store::load_skill_list(&state).unwrap().len(), 1);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn health_check_normalizes_a_verbatim_skill_directory_path() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-health-verbatim-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let skill_path = root.join("healthy");
+        std::fs::create_dir_all(&skill_path).unwrap();
+        std::fs::write(skill_path.join("SKILL.md"), "---\nname: healthy\n---").unwrap();
+        let verbatim_path = format!(r"\\?\{}", skill_path.display());
+        let skill = Skill {
+            source_type: "central".into(),
+            central_path: verbatim_path,
+            ..Default::default()
+        };
+
+        let update = evaluate_skill_health_update(skill);
+        assert_eq!(update.skill.source_health, "ok");
+        assert_eq!(
+            path_key(Path::new(&update.skill.central_path)),
+            path_key(&skill_path)
+        );
+        assert!(!update.skill.central_path.starts_with(r"\\?\"));
+
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1984,6 +2795,191 @@ mod tests {
         let (health, message) = evaluate_skill_health(&skill);
         assert_eq!(health, "missing");
         assert_eq!(message.as_deref(), Some("SKILL.md is missing"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn complete_local_skill_stays_healthy_when_legacy_source_identity_is_invalid() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-health-complete-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let skill_path = root.join("healthy");
+        std::fs::create_dir_all(&skill_path).unwrap();
+        std::fs::write(skill_path.join("SKILL.md"), "---\nname: healthy\n---").unwrap();
+        let skill = Skill {
+            source_type: "central".into(),
+            central_path: skill_path.to_string_lossy().to_string(),
+            source_root: Some(root.join("wrong-root").to_string_lossy().to_string()),
+            source_relative_path: Some("wrong-path".into()),
+            ..Default::default()
+        };
+
+        let update = evaluate_skill_health_update(skill);
+        assert_eq!(update.skill.source_health, "ok");
+        assert!(update.skill.health_message.is_none());
+        assert!(!update.remove_index);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn health_sync_removes_only_confirmed_missing_local_skill_indexes() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-health-sync-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = root.join("app");
+        let source_root = root.join("source");
+        let deleted_path = source_root.join("deleted");
+        let central_deleted_path = source_root.join("central-deleted");
+        let missing_file_path = source_root.join("missing-file");
+        let mismatched_path = source_root.join("mismatched");
+        let git_path = root.join("git-checkout");
+        std::fs::create_dir_all(&source_root).unwrap();
+        std::fs::create_dir_all(&missing_file_path).unwrap();
+        std::fs::create_dir_all(&mismatched_path).unwrap();
+        std::fs::create_dir_all(&git_path).unwrap();
+
+        let state = SqliteDbState::new(&app_dir).unwrap();
+        let deleted = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Deleted".into(),
+                source_type: Some("local".into()),
+                central_path: Some(deleted_path.to_string_lossy().to_string()),
+                source_root: Some(source_root.to_string_lossy().to_string()),
+                source_relative_path: Some("deleted".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let central_deleted = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Central deleted".into(),
+                source_type: Some("central".into()),
+                central_path: Some(central_deleted_path.to_string_lossy().to_string()),
+                source_root: Some(source_root.to_string_lossy().to_string()),
+                source_relative_path: Some("central-deleted".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let missing_file = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Missing file".into(),
+                source_type: Some("central".into()),
+                central_path: Some(missing_file_path.to_string_lossy().to_string()),
+                source_root: Some(source_root.to_string_lossy().to_string()),
+                source_relative_path: Some("missing-file".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mismatched = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Mismatched".into(),
+                source_type: Some("local".into()),
+                central_path: Some(mismatched_path.to_string_lossy().to_string()),
+                source_root: Some(source_root.to_string_lossy().to_string()),
+                source_relative_path: Some("other".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let git = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Git".into(),
+                source_type: Some("git".into()),
+                central_path: Some(git_path.to_string_lossy().to_string()),
+                target_path: Some(root.join("missing-target").to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&git_path).unwrap();
+
+        let updates = store::load_skill_list(&state)
+            .unwrap()
+            .into_iter()
+            .map(evaluate_skill_health_update)
+            .collect::<Vec<_>>();
+        let removed_ids = updates
+            .iter()
+            .filter(|update| update.remove_index)
+            .map(|update| update.skill.id.clone())
+            .collect::<Vec<_>>();
+        let checked = updates
+            .into_iter()
+            .filter(|update| !update.remove_index)
+            .map(|update| update.skill)
+            .collect::<Vec<_>>();
+        let checked = store::save_skill_health_sync(&state, checked, &removed_ids).unwrap();
+
+        assert_eq!(removed_ids.len(), 2);
+        assert!(removed_ids.contains(&deleted.id));
+        assert!(removed_ids.contains(&central_deleted.id));
+        assert!(store::load_skill(&state, &deleted.id).unwrap().is_none());
+        assert!(store::load_skill(&state, &central_deleted.id)
+            .unwrap()
+            .is_none());
+        assert!(store::load_skill(&state, &missing_file.id)
+            .unwrap()
+            .is_some());
+        assert!(store::load_skill(&state, &mismatched.id).unwrap().is_some());
+        assert!(store::load_skill(&state, &git.id).unwrap().is_some());
+        assert!(checked
+            .iter()
+            .any(|skill| { skill.id == missing_file.id && skill.source_health == "missing" }));
+        assert!(checked
+            .iter()
+            .any(|skill| { skill.id == mismatched.id && skill.source_health == "error" }));
+        assert!(checked
+            .iter()
+            .any(|skill| { skill.id == git.id && skill.source_health == "missing" }));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn health_sync_requires_matching_source_identity_before_removal() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-health-identity-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = root.join("app");
+        let source_root = root.join("source");
+        let path = source_root.join("missing");
+        std::fs::create_dir_all(&source_root).unwrap();
+        let state = SqliteDbState::new(&app_dir).unwrap();
+        let skill = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "Unverified".into(),
+                source_type: Some("local".into()),
+                central_path: Some(path.to_string_lossy().to_string()),
+                source_root: Some(source_root.to_string_lossy().to_string()),
+                source_relative_path: Some("../missing".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let update = evaluate_skill_health_update(skill);
+        assert!(!update.remove_index);
+        assert_eq!(update.skill.source_health, "error");
+        assert!(update
+            .skill
+            .health_message
+            .as_deref()
+            .is_some_and(|message| message.contains("relative path is invalid")));
+
+        drop(state);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2177,9 +3173,11 @@ mod tests {
             .join("embedded")
             .join("bin")
             .join("ignored");
+        let ignored_system_skill = root.join("Config.Msi").join("ignored");
         std::fs::create_dir_all(&project_skill).unwrap();
         std::fs::create_dir_all(&ignored_git_skill).unwrap();
         std::fs::create_dir_all(&ignored_installer_skill).unwrap();
+        std::fs::create_dir_all(&ignored_system_skill).unwrap();
         std::fs::write(
             project_skill.join("SKILL.md"),
             "---\nname: project-review\n---",
@@ -2193,6 +3191,11 @@ mod tests {
         std::fs::write(
             ignored_installer_skill.join("SKILL.md"),
             "---\nname: ignored-installer\n---",
+        )
+        .unwrap();
+        std::fs::write(
+            ignored_system_skill.join("SKILL.md"),
+            "---\nname: ignored-system\n---",
         )
         .unwrap();
 
@@ -2212,19 +3215,588 @@ mod tests {
         assert!(directories.contains(&project_skill));
         assert!(!directories.contains(&ignored_git_skill));
         assert!(!directories.contains(&ignored_installer_skill));
+        assert!(!directories.contains(&ignored_system_skill));
         assert!(warnings.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn project_scan_skips_installer_and_package_cache_directories() {
+    fn scan_root_traversal_assigns_every_nested_skill_to_its_first_level_project() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-scan-root-projects-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let scan_root = root.join("workspaces");
+        let project_a_skill = scan_root
+            .join("project-a")
+            .join("tools")
+            .join(".agents")
+            .join("skills")
+            .join("tool-review");
+        let project_b_skill = scan_root
+            .join("project-b")
+            .join("packages")
+            .join("web")
+            .join(".cursor")
+            .join("skills")
+            .join("web-review");
+        let ignored_root_skill = scan_root
+            .join(".agents")
+            .join("skills")
+            .join("not-a-project");
+        for directory in [&project_a_skill, &project_b_skill, &ignored_root_skill] {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(directory.join("SKILL.md"), "---\n---").unwrap();
+        }
+
+        let mut visited = HashSet::new();
+        let mut directories = Vec::new();
+        let mut warnings = Vec::new();
+        let stop = collect_scanned_skill_directories(
+            &scan_root,
+            super::SkillScanRootKind::ProjectCollection,
+            &mut visited,
+            &mut directories,
+            &mut warnings,
+            &|| false,
+            &mut |_| {},
+        );
+        let scan = build_skill_scan_inventory_from_parts(
+            Vec::new(),
+            vec![scan_root.clone()],
+            directories,
+            warnings,
+            visited.len(),
+            stop == super::SkillTraversalStop::Complete,
+        )
+        .unwrap();
+
+        assert_eq!(stop, super::SkillTraversalStop::Complete);
+        assert_eq!(scan.candidates.len(), 2);
+        assert!(scan.candidates.iter().all(|candidate| {
+            let root = Path::new(&candidate.source_root);
+            root == scan_root.join("project-a") || root == scan_root.join("project-b")
+        }));
+        assert!(scan.candidates.iter().any(|candidate| {
+            candidate.name == "tool-review"
+                && candidate.source_relative_path == "tools/.agents/skills/tool-review"
+        }));
+        assert!(scan.candidates.iter().any(|candidate| {
+            candidate.name == "web-review"
+                && candidate.source_relative_path == "packages/web/.cursor/skills/web-review"
+        }));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_uses_scan_root_first_level_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-project-skill-roots-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let collection = root.join("workspaces");
+        let project_a = collection.join("项目A");
+        let project_b = collection.join("项目B");
+        let empty_project = collection.join("空项目");
+        let global_project = root.join("Home").join("asus");
+        let global_skills = global_project.join(".cursor").join("skills");
+        let writing = project_a
+            .join("superpower-tools")
+            .join(".agents")
+            .join("skills")
+            .join("写作助手");
+        let images = project_a
+            .join("tools")
+            .join(".cursor")
+            .join("skills")
+            .join("图片生成");
+        let search = project_b
+            .join("packages")
+            .join("web")
+            .join(".agents")
+            .join("skills")
+            .join("网页搜索");
+        let global = global_skills.join("global-review");
+
+        std::fs::create_dir_all(&empty_project).unwrap();
+        for directory in [&writing, &images, &search, &global] {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(directory.join("SKILL.md"), "---\n---").unwrap();
+        }
+        std::fs::write(writing.join("SKILL.md"), "---\nname: 不应作为目录名称\n---").unwrap();
+
+        let scan = super::build_skill_scan_inventory_from_roots(
+            Vec::new(),
+            vec![
+                super::SkillScanRoot {
+                    path: collection.clone(),
+                    kind: super::SkillScanRootKind::ProjectCollection,
+                },
+                super::SkillScanRoot {
+                    path: global_skills.clone(),
+                    kind: super::SkillScanRootKind::DirectSkillCollection,
+                },
+            ],
+            vec![
+                writing.clone(),
+                images.clone(),
+                search.clone(),
+                global.clone(),
+            ],
+            Vec::new(),
+            4,
+            true,
+        )
+        .unwrap();
+        let project_a = std::fs::canonicalize(project_a)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let project_b = std::fs::canonicalize(project_b)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let empty_project = std::fs::canonicalize(empty_project)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let global_project = std::fs::canonicalize(global_project)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let by_name = |name: &str| {
+            scan.candidates
+                .iter()
+                .find(|candidate| candidate.name == name)
+                .unwrap()
+        };
+
+        assert_eq!(
+            path_key(Path::new(&by_name("写作助手").source_root)),
+            path_key(Path::new(&project_a))
+        );
+        assert_eq!(
+            path_key(Path::new(&by_name("图片生成").source_root)),
+            path_key(Path::new(&project_a))
+        );
+        assert_eq!(
+            by_name("写作助手").source_relative_path,
+            "superpower-tools/.agents/skills/写作助手"
+        );
+        assert_eq!(
+            by_name("图片生成").source_relative_path,
+            "tools/.cursor/skills/图片生成"
+        );
+        assert_eq!(
+            path_key(Path::new(&by_name("网页搜索").source_root)),
+            path_key(Path::new(&project_b))
+        );
+        assert_eq!(
+            by_name("网页搜索").source_relative_path,
+            "packages/web/.agents/skills/网页搜索"
+        );
+        assert_eq!(
+            path_key(Path::new(&by_name("global-review").source_root)),
+            path_key(Path::new(&global_project))
+        );
+        assert_eq!(
+            by_name("global-review").source_relative_path,
+            ".cursor/skills/global-review"
+        );
+
+        let project_a_tree = scan
+            .projects
+            .iter()
+            .find(|project| project.project_name == "项目A")
+            .unwrap();
+        let project_b_tree = scan
+            .projects
+            .iter()
+            .find(|project| project.project_name == "项目B")
+            .unwrap();
+        let empty_project_tree = scan
+            .projects
+            .iter()
+            .find(|project| project.project_name == "空项目")
+            .unwrap();
+        assert_eq!(
+            path_key(Path::new(&project_a_tree.project_path)),
+            path_key(Path::new(&project_a))
+        );
+        assert_eq!(
+            path_key(Path::new(&project_b_tree.project_path)),
+            path_key(Path::new(&project_b))
+        );
+        assert_eq!(
+            path_key(Path::new(&empty_project_tree.project_path)),
+            path_key(Path::new(&empty_project))
+        );
+        assert_eq!(project_a_tree.skills.len(), 2);
+        assert_eq!(project_b_tree.skills.len(), 1);
+        assert!(empty_project_tree.skills.is_empty());
+        assert_eq!(
+            project_a_tree
+                .skills
+                .iter()
+                .map(|skill| skill.skill_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["写作助手", "图片生成"]
+        );
+        assert_eq!(
+            project_b_tree
+                .skills
+                .iter()
+                .map(|skill| skill.skill_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["网页搜索"]
+        );
+        assert!(project_a_tree.skills.iter().all(
+            |skill| path_key(Path::new(&skill.project_path)) == path_key(Path::new(&project_a))
+        ));
+        assert!(project_b_tree.skills.iter().all(
+            |skill| path_key(Path::new(&skill.project_path)) == path_key(Path::new(&project_b))
+        ));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_keeps_same_named_projects_in_distinct_scan_roots() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-multiple-project-scan-roots-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let first_collection = root.join("D").join("workspaces");
+        let second_collection = root.join("E").join("projects");
+        let first = first_collection
+            .join("my-project")
+            .join("tools")
+            .join(".agents")
+            .join("skills")
+            .join("review");
+        let second = second_collection
+            .join("my-project")
+            .join("packages")
+            .join("web")
+            .join(".cursor")
+            .join("skills")
+            .join("review");
+        for directory in [&first, &second] {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(directory.join("SKILL.md"), "---\nname: review\n---").unwrap();
+        }
+
+        let scan = build_skill_scan_inventory_from_parts(
+            Vec::new(),
+            vec![first_collection.clone(), second_collection.clone()],
+            vec![first, second],
+            Vec::new(),
+            2,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(scan.candidates.len(), 2);
+        assert!(scan
+            .candidates
+            .iter()
+            .all(|candidate| candidate.status == "new"));
+        assert!(scan.candidates.iter().any(|candidate| {
+            path_key(Path::new(&candidate.source_root))
+                == path_key(&first_collection.join("my-project"))
+        }));
+        assert!(scan.candidates.iter().any(|candidate| {
+            path_key(Path::new(&candidate.source_root))
+                == path_key(&second_collection.join("my-project"))
+        }));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_prefers_the_most_specific_overlapping_collection_root() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-overlapping-project-scan-roots-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let outer_root = root.join("workspaces");
+        let inner_root = outer_root.join("department");
+        let skill = inner_root
+            .join("project-a")
+            .join("tools")
+            .join(".agents")
+            .join("skills")
+            .join("review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\n---").unwrap();
+
+        let scan = build_skill_scan_inventory_from_parts(
+            Vec::new(),
+            vec![outer_root, inner_root.clone()],
+            vec![skill],
+            Vec::new(),
+            1,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(scan.candidates.len(), 1);
+        assert_eq!(
+            path_key(Path::new(&scan.candidates[0].source_root)),
+            path_key(&inner_root.join("project-a"))
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_root_kind_only_uses_known_direct_skill_collections() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-scan-root-kind-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = SqliteDbState::new(&root).unwrap();
+        let collection_named_skills = root.join("workspace").join("skills");
+        let project_skill_collection = root
+            .join("workspace")
+            .join("my-project")
+            .join(".agents")
+            .join("skills");
+        let default_collection = state.app_dir.join("skills");
+        assert_eq!(
+            super::skill_scan_root_kind(&state, &collection_named_skills),
+            super::SkillScanRootKind::ProjectCollection
+        );
+        assert_eq!(
+            super::skill_scan_root_kind(&state, &project_skill_collection),
+            super::SkillScanRootKind::DirectSkillCollection
+        );
+        assert_eq!(
+            super::skill_scan_root_kind(&state, &default_collection),
+            super::SkillScanRootKind::DirectSkillCollection
+        );
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let user_collection = PathBuf::from(home).join(".cursor").join("skills");
+            assert_eq!(
+                super::skill_scan_root_kind(&state, &user_collection),
+                super::SkillScanRootKind::DirectSkillCollection
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn direct_project_skill_roots_use_the_parent_project_not_the_skills_container() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-direct-project-skill-roots-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let first_project = root.join("my-project");
+        let second_project = root.join("other-project");
+        let first_skills_root = first_project.join(".agents").join("skills");
+        let second_skills_root = second_project.join(".cursor").join("skills");
+        let brandkit = first_skills_root.join("brandkit");
+        let review_pr = second_skills_root.join("review-pr");
+        for directory in [&brandkit, &review_pr] {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(
+                directory.join("SKILL.md"),
+                "---\nname: ignored-metadata\n---",
+            )
+            .unwrap();
+        }
+
+        let scan = build_skill_scan_inventory_from_roots(
+            Vec::new(),
+            vec![
+                SkillScanRoot {
+                    path: first_skills_root,
+                    kind: SkillScanRootKind::DirectSkillCollection,
+                },
+                SkillScanRoot {
+                    path: second_skills_root,
+                    kind: SkillScanRootKind::DirectSkillCollection,
+                },
+            ],
+            vec![brandkit.clone(), review_pr.clone()],
+            Vec::new(),
+            2,
+            true,
+        )
+        .unwrap();
+        let first_project = std::fs::canonicalize(first_project)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let second_project = std::fs::canonicalize(second_project)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let first_skill = std::fs::canonicalize(brandkit)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let second_skill = std::fs::canonicalize(review_pr)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+
+        assert_eq!(scan.projects.len(), 2);
+        assert!(scan
+            .projects
+            .iter()
+            .all(|project| project.project_name != "skills"));
+        let first = scan
+            .projects
+            .iter()
+            .find(|project| project.project_name == "my-project")
+            .unwrap();
+        let second = scan
+            .projects
+            .iter()
+            .find(|project| project.project_name == "other-project")
+            .unwrap();
+        assert_eq!(
+            path_key(Path::new(&first.project_path)),
+            path_key(Path::new(&first_project))
+        );
+        assert_eq!(
+            path_key(Path::new(&second.project_path)),
+            path_key(Path::new(&second_project))
+        );
+        assert_eq!(first.skills.len(), 1);
+        assert_eq!(second.skills.len(), 1);
+        assert_eq!(first.skills[0].skill_name, "brandkit");
+        assert_eq!(second.skills[0].skill_name, "review-pr");
+        assert_eq!(
+            path_key(Path::new(&first.skills[0].skill_path)),
+            path_key(Path::new(&first_skill))
+        );
+        assert_eq!(
+            path_key(Path::new(&second.skills[0].skill_path)),
+            path_key(Path::new(&second_skill))
+        );
+        assert_eq!(
+            path_key(Path::new(&first.skills[0].project_path)),
+            path_key(Path::new(&first_project))
+        );
+        assert_eq!(
+            path_key(Path::new(&second.skills[0].project_path)),
+            path_key(Path::new(&second_project))
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scan_root_preferences_require_absolute_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-scan-root-paths-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = SqliteDbState::new(&root).unwrap();
+
+        assert!(super::save_skill_scan_preferences_inner(
+            &state,
+            super::SkillScanPreferences {
+                roots: vec!["relative/workspaces".into()],
+            },
+        )
+        .is_err());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_skips_scan_root_and_project_root_skill_files() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-scan-root-level-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let scan_root = root.join("workspaces");
+        let root_skill = scan_root.join("SKILL.md");
+        let project_skill = scan_root.join("project-a").join("SKILL.md");
+        std::fs::create_dir_all(project_skill.parent().unwrap()).unwrap();
+        std::fs::write(&root_skill, "---\nname: root\n---").unwrap();
+        std::fs::write(&project_skill, "---\nname: project\n---").unwrap();
+
+        let mut visited = HashSet::new();
+        let mut directories = Vec::new();
+        let mut warnings = Vec::new();
+        let stop = collect_scanned_skill_directories(
+            &scan_root,
+            super::SkillScanRootKind::ProjectCollection,
+            &mut visited,
+            &mut directories,
+            &mut warnings,
+            &|| false,
+            &mut |_| {},
+        );
+
+        assert_eq!(stop, super::SkillTraversalStop::Complete);
+        assert!(directories.is_empty());
+        assert!(warnings.iter().any(|warning| warning.contains("project-a")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_keeps_suffix_style_project_directories_as_first_level_roots() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-suffix-project-scan-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let scan_root = root.join("workspaces");
+        let project_root = scan_root.join("demo.agents");
+        let skill = project_root
+            .join("nested")
+            .join(".cursor")
+            .join("skills")
+            .join("review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: review\n---").unwrap();
+
+        let scan = build_skill_scan_inventory_from_parts(
+            Vec::new(),
+            vec![scan_root],
+            vec![skill],
+            Vec::new(),
+            1,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(scan.candidates.len(), 1);
+        assert_eq!(
+            path_key(Path::new(&scan.candidates[0].source_root)),
+            path_key(&project_root)
+        );
+        assert_eq!(
+            scan.candidates[0].source_relative_path,
+            "nested/.cursor/skills/review"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_scan_skips_system_installer_and_package_cache_directories() {
         for directory in [
             "HashiCorp",
             "Program Files",
             "Program Files (x86)",
             "ProgramData",
             "AppData",
+            "Config.Msi",
+            "PerfLogs",
+            "IntelOptaneData",
+            "CodexSandboxOffline",
             ".next",
+            ".cache",
+            "tmp",
+            "temp",
             ".terraform",
             ".venv",
             "venv",
@@ -2236,14 +3808,13 @@ mod tests {
     }
 
     #[test]
-    fn all_project_scan_adds_every_local_fixed_drive() {
+    fn all_project_scan_uses_fixed_drive_roots() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-all-project-roots-{}",
             uuid::Uuid::new_v4()
         ));
         let state = SqliteDbState::new(&root).unwrap();
 
-        let scoped = skill_scan_roots(&state, &SkillScanScope::default()).unwrap();
         let all_projects = skill_scan_roots(
             &state,
             &SkillScanScope {
@@ -2252,12 +3823,16 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(all_projects.len() >= scoped.len());
-        for drive in crate::scan::local_fixed_drive_roots() {
-            assert!(all_projects
+        assert_eq!(
+            all_projects
                 .iter()
-                .any(|root| path_key(root) == path_key(&drive)));
-        }
+                .map(|path| path_key(path))
+                .collect::<Vec<_>>(),
+            local_fixed_drive_roots()
+                .iter()
+                .map(|path| path_key(path))
+                .collect::<Vec<_>>(),
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(root);

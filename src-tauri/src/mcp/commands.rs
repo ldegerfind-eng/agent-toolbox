@@ -1131,7 +1131,7 @@ pub async fn scan_mcp_inventory(
         let mut scanned = 0usize;
         let mut progress = |path: &Path| {
             scanned += 1;
-            if scanned == 1 || scanned % 20 == 0 {
+            if scanned == 1 || scanned.is_multiple_of(20) {
                 crate::scan::emit_progress(
                     &worker_app,
                     &worker_id,

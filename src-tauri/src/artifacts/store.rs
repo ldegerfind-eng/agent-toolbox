@@ -14,9 +14,10 @@ use super::path::is_within_root;
 use super::path::{canonicalize_existing, path_identity};
 use super::scanner::{extension_and_category, is_disallowed_system_root, MAX_ARTIFACT_FILE_SIZE};
 use super::types::{
-    AdoptArtifactCandidatesRequest, Artifact, ArtifactCandidate, ArtifactCategory,
-    ArtifactListQuery, ArtifactListResult, ArtifactPreferences, ArtifactScanRoot,
-    ArtifactScanRootInput, ArtifactSortBy, ArtifactStatus, SortDirection,
+    AdoptArtifactCandidatesRequest, AdoptArtifactChangesRequest, Artifact, ArtifactCandidate,
+    ArtifactCategory, ArtifactChangeKind, ArtifactListQuery, ArtifactListResult,
+    ArtifactPreferences, ArtifactScanRoot, ArtifactScanRootInput, ArtifactSortBy, ArtifactStatus,
+    ArtifactView, SortDirection,
 };
 
 pub const ARTIFACT_PREFERENCES_KEY: &str = "artifact_preferences";
@@ -24,7 +25,7 @@ pub const MAX_PAGE_SIZE: usize = 200;
 pub const MAX_ADOPTION_CANDIDATES: usize = 1_000;
 pub const MAX_ADOPTION_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
-fn artifact_to_db_value(artifact: &Artifact) -> Result<Value, String> {
+pub(crate) fn artifact_to_db_value(artifact: &Artifact) -> Result<Value, String> {
     let mut value = serde_json::to_value(artifact).map_err(|error| error.to_string())?;
     let object = value
         .as_object_mut()
@@ -37,7 +38,7 @@ fn artifact_to_db_value(artifact: &Artifact) -> Result<Value, String> {
     Ok(value)
 }
 
-fn artifact_from_db_value(value: Value) -> Result<Artifact, String> {
+pub(crate) fn artifact_from_db_value(value: Value) -> Result<Artifact, String> {
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
@@ -67,6 +68,11 @@ pub fn save_artifact_preferences(
         }
         if input.categories.is_empty() {
             return Err("Every scan root must allow at least one file category".into());
+        }
+        if let Some(project_id) = input.project_id.as_deref() {
+            if !super::project_store::project_exists(state, project_id)? {
+                return Err("The selected artifact project does not exist".into());
+            }
         }
 
         let category_count = input
@@ -106,6 +112,7 @@ pub fn save_artifact_preferences(
             source: source.to_string(),
             enabled: input.enabled,
             categories: input.categories,
+            project_id: input.project_id,
             created_at: existing
                 .map(|root| root.created_at.clone())
                 .unwrap_or_else(|| now.clone()),
@@ -199,6 +206,25 @@ pub fn list_artifacts(
                     .iter()
                     .any(|source| source.eq_ignore_ascii_case(&artifact.source)))
             && (query.statuses.is_empty() || query.statuses.contains(&artifact.status))
+            && query
+                .project_id
+                .as_ref()
+                .is_none_or(|project_id| artifact.project_id.as_ref() == Some(project_id))
+            && (!query.unclassified_only || artifact.project_id.is_none())
+            && (query.tags.is_empty()
+                || query.tags.iter().all(|tag| {
+                    artifact
+                        .tags
+                        .iter()
+                        .any(|value| value.eq_ignore_ascii_case(tag))
+                }))
+            && (!query.favorite_only || artifact.is_favorite)
+            && match query.view {
+                None | Some(ArtifactView::All) => true,
+                Some(ArtifactView::Invalid) => artifact.status != ArtifactStatus::Healthy,
+                Some(ArtifactView::RecentAdded) => is_recent(&artifact.created_at),
+                Some(ArtifactView::RecentModified) => is_recent(&artifact.modified_at),
+            }
     });
 
     all.sort_by(|left, right| {
@@ -239,15 +265,10 @@ pub fn update_artifact_status(
     conn: &Connection,
     artifact: &mut Artifact,
     status: ArtifactStatus,
-    size_bytes: Option<u64>,
-    modified_at: Option<String>,
 ) -> Result<(), String> {
     artifact.status = status;
-    if let Some(size) = size_bytes {
-        artifact.size_bytes = size;
-    }
-    if let Some(modified) = modified_at {
-        artifact.modified_at = modified;
+    if status == ArtifactStatus::Healthy {
+        artifact.last_seen_at = Utc::now().to_rfc3339();
     }
     artifact.updated_at = Utc::now().to_rfc3339();
     helpers::db_put(
@@ -280,11 +301,23 @@ pub fn new_artifact(input: NewArtifact) -> Artifact {
         source: input.source,
         source_root_id: input.source_root_id,
         size_bytes: input.size_bytes,
-        modified_at: input.modified_at,
+        modified_at: input.modified_at.clone(),
         status: ArtifactStatus::Healthy,
+        project_id: None,
+        tags: Vec::new(),
+        note: String::new(),
+        is_favorite: false,
+        last_seen_at: input.modified_at,
+        preview_status: None,
         created_at: now.clone(),
         updated_at: now,
     }
+}
+
+fn is_recent(value: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|date| date.with_timezone(&Utc) >= Utc::now() - chrono::Duration::days(30))
+        .unwrap_or(false)
 }
 
 fn estimated_candidate_bytes(candidate: &ArtifactCandidate) -> usize {
@@ -296,7 +329,7 @@ fn estimated_candidate_bytes(candidate: &ArtifactCandidate) -> usize {
         + 128
 }
 
-fn validate_candidate(
+pub(crate) fn validate_candidate(
     conn: &Connection,
     candidate: &ArtifactCandidate,
     roots: &[ArtifactScanRoot],
@@ -342,7 +375,7 @@ fn validate_candidate(
         .map(chrono::DateTime::<Utc>::from)
         .map_err(|error| format!("Unable to refresh candidate metadata: {}", error.kind()))?
         .to_rfc3339();
-    Ok(new_artifact(NewArtifact {
+    let mut artifact = new_artifact(NewArtifact {
         name,
         path: canonical_file.to_string_lossy().to_string(),
         extension,
@@ -351,7 +384,127 @@ fn validate_candidate(
         source_root_id: root.id.clone(),
         size_bytes: metadata.len(),
         modified_at: modified,
-    }))
+    });
+    artifact.project_id = root.project_id.clone();
+    Ok(artifact)
+}
+
+pub fn adopt_changes(
+    state: &SqliteDbState,
+    request: AdoptArtifactChangesRequest,
+) -> Result<Vec<Artifact>, String> {
+    if request.selected_indices.is_empty() {
+        return Err("Select at least one change to adopt".into());
+    }
+    if request.selected_indices.len() > MAX_ADOPTION_CANDIDATES {
+        return Err(format!(
+            "A single adoption can contain at most {MAX_ADOPTION_CANDIDATES} changes"
+        ));
+    }
+    let estimated_bytes = request
+        .candidates
+        .iter()
+        .map(|change| estimated_candidate_bytes(&change.candidate) + 96)
+        .sum::<usize>();
+    if estimated_bytes > MAX_ADOPTION_REQUEST_BYTES {
+        return Err("The adoption request exceeds the 2 MiB safety limit".into());
+    }
+    let mut unique = HashSet::new();
+    for index in &request.selected_indices {
+        if *index >= request.candidates.len() || !unique.insert(*index) {
+            return Err("A selected change index is invalid or duplicated".into());
+        }
+        if request.candidates[*index].kind == ArtifactChangeKind::Existing {
+            return Err("Unchanged artifacts cannot be adopted".into());
+        }
+    }
+
+    let preferences = get_artifact_preferences(state)?;
+    let mut conn = state.conn.lock().map_err(|error| error.to_string())?;
+    let transaction = conn.transaction().map_err(|error| error.to_string())?;
+    let mut adopted = Vec::new();
+    for index in request.selected_indices {
+        let change = &request.candidates[index];
+        if change.kind == ArtifactChangeKind::Added {
+            let mut artifact =
+                validate_candidate(&transaction, &change.candidate, &preferences.roots)?;
+            artifact.project_id = preferences
+                .roots
+                .iter()
+                .find(|root| root.id == artifact.source_root_id)
+                .and_then(|root| root.project_id.clone());
+            insert_artifact(&transaction, &artifact)?;
+            adopted.push(artifact);
+            continue;
+        }
+
+        let id = change
+            .artifact_id
+            .as_deref()
+            .ok_or_else(|| "A changed candidate is missing its artifact identity".to_string())?;
+        let mut artifact = get_artifact(&transaction, id)?
+            .ok_or_else(|| "A changed artifact record was not found".to_string())?;
+        let root = preferences
+            .roots
+            .iter()
+            .find(|root| root.id == change.candidate.scan_root_id && root.enabled)
+            .ok_or_else(|| {
+                "The candidate scan root is no longer enabled or available".to_string()
+            })?;
+        let input_path = Path::new(&change.candidate.path);
+        let input_metadata = std::fs::symlink_metadata(input_path)
+            .map_err(|error| format!("A selected candidate is unavailable: {}", error.kind()))?;
+        if !input_metadata.is_file()
+            || is_directory_link(input_path, input_metadata.file_type().is_symlink())
+        {
+            return Err("A selected candidate is not a regular file".into());
+        }
+        let canonical_root = canonicalize_existing(Path::new(&root.path))?;
+        let canonical_file = canonicalize_existing(input_path)?;
+        if !is_within_root(&canonical_file, &canonical_root)
+            || path_identity(Path::new(&artifact.path)) != path_identity(&canonical_file)
+            || artifact.source_root_id != root.id
+        {
+            return Err("A changed candidate no longer matches its trusted record".into());
+        }
+        let metadata = std::fs::metadata(&canonical_file)
+            .map_err(|error| format!("Unable to refresh candidate metadata: {}", error.kind()))?;
+        if metadata.len() > MAX_ARTIFACT_FILE_SIZE {
+            return Err("A selected candidate exceeds the 2 GiB file size limit".into());
+        }
+        let (extension, category) = extension_and_category(&canonical_file).ok_or_else(|| {
+            "A selected candidate no longer has a supported file type".to_string()
+        })?;
+        if !root.categories.contains(&category) {
+            return Err("A selected candidate type is no longer enabled for its scan root".into());
+        }
+        artifact.name = canonical_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "A selected candidate has an unsupported file name".to_string())?
+            .to_string();
+        artifact.extension = extension;
+        artifact.category = category;
+        artifact.source = root.source.clone();
+        artifact.size_bytes = metadata.len();
+        artifact.modified_at = metadata
+            .modified()
+            .map(chrono::DateTime::<Utc>::from)
+            .map_err(|error| format!("Unable to refresh candidate metadata: {}", error.kind()))?
+            .to_rfc3339();
+        artifact.last_seen_at = Utc::now().to_rfc3339();
+        artifact.status = ArtifactStatus::Healthy;
+        artifact.updated_at = Utc::now().to_rfc3339();
+        helpers::db_put(
+            &transaction,
+            DbTable::Artifact,
+            &artifact.id,
+            &artifact_to_db_value(&artifact)?,
+        )?;
+        adopted.push(artifact);
+    }
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(adopted)
 }
 
 pub fn adopt_candidates(
@@ -398,51 +551,43 @@ pub fn adopt_candidates(
     Ok(adopted)
 }
 
-fn status_for_artifact(
-    artifact: &Artifact,
-    roots: &[ArtifactScanRoot],
-) -> (ArtifactStatus, Option<u64>, Option<String>) {
+fn status_for_artifact(artifact: &Artifact, roots: &[ArtifactScanRoot]) -> ArtifactStatus {
     let Some(root) = roots.iter().find(|root| root.id == artifact.source_root_id) else {
-        return (ArtifactStatus::Inaccessible, None, None);
+        return ArtifactStatus::Inaccessible;
     };
     let path = Path::new(&artifact.path);
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (ArtifactStatus::Missing, None, None);
+            return ArtifactStatus::Missing;
         }
-        Err(_) => return (ArtifactStatus::Inaccessible, None, None),
+        Err(_) => return ArtifactStatus::Inaccessible,
     };
     if !metadata.is_file() || is_directory_link(path, metadata.file_type().is_symlink()) {
-        return (ArtifactStatus::TypeChanged, None, None);
+        return ArtifactStatus::TypeChanged;
     }
     let canonical_root = match canonicalize_existing(Path::new(&root.path)) {
         Ok(path) => path,
-        Err(_) => return (ArtifactStatus::Inaccessible, None, None),
+        Err(_) => return ArtifactStatus::Inaccessible,
     };
     let canonical_file = match canonicalize_existing(path) {
         Ok(path) => path,
-        Err(_) => return (ArtifactStatus::Inaccessible, None, None),
+        Err(_) => return ArtifactStatus::Inaccessible,
     };
     if !is_within_root(&canonical_file, &canonical_root) {
-        return (ArtifactStatus::Inaccessible, None, None);
+        return ArtifactStatus::Inaccessible;
     }
     let Some((extension, category)) = extension_and_category(&canonical_file) else {
-        return (ArtifactStatus::TypeChanged, None, None);
+        return ArtifactStatus::TypeChanged;
     };
     if extension != artifact.extension
         || category != artifact.category
         || !root.categories.contains(&category)
         || metadata.len() > MAX_ARTIFACT_FILE_SIZE
     {
-        return (ArtifactStatus::TypeChanged, None, None);
+        return ArtifactStatus::TypeChanged;
     }
-    let modified = metadata
-        .modified()
-        .ok()
-        .map(chrono::DateTime::<Utc>::from)
-        .map(|value| value.to_rfc3339());
-    (ArtifactStatus::Healthy, Some(metadata.len()), modified)
+    ArtifactStatus::Healthy
 }
 
 pub fn refresh_artifact_health(
@@ -472,8 +617,13 @@ pub fn refresh_artifact_health(
     };
 
     for artifact in &mut artifacts {
-        let (status, size, modified) = status_for_artifact(artifact, &preferences.roots);
-        update_artifact_status(&conn, artifact, status, size, modified)?;
+        let status = status_for_artifact(artifact, &preferences.roots);
+        if status == ArtifactStatus::Missing {
+            helpers::db_delete(&conn, DbTable::Artifact, &artifact.id)?;
+            artifact.status = ArtifactStatus::Missing;
+        } else {
+            update_artifact_status(&conn, artifact, status)?;
+        }
     }
     Ok(artifacts)
 }
@@ -484,7 +634,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::artifacts::incremental_scanner::scan_incremental_controlled;
+    use crate::artifacts::project_store::{create_project, update_artifact_metadata};
     use crate::artifacts::scanner::{existing_path_identities, scan_roots_controlled, ScanLimits};
+    use crate::artifacts::types::{ArtifactProjectInput, UpdateArtifactMetadataRequest};
     use crate::db::SqliteDbState;
 
     struct TestDir(PathBuf);
@@ -525,6 +678,7 @@ mod tests {
             source: "Codex".into(),
             enabled: true,
             categories: vec![ArtifactCategory::Image, ArtifactCategory::Document],
+            project_id: None,
         };
 
         let saved = save_artifact_preferences(&state, vec![input.clone()]).unwrap();
@@ -551,6 +705,7 @@ mod tests {
                 source: "Codex".into(),
                 enabled: true,
                 categories: vec![ArtifactCategory::Document],
+                project_id: None,
             }],
         )
         .unwrap_err();
@@ -662,6 +817,7 @@ mod tests {
                 source: "Codex".into(),
                 enabled: true,
                 categories: vec![ArtifactCategory::Document],
+                project_id: None,
             }],
         )
         .unwrap();
@@ -681,6 +837,79 @@ mod tests {
     }
 
     #[test]
+    fn change_adoption_rolls_back_added_and_existing_records_as_one_transaction() {
+        let (temp, state) = state();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let existing_file = root.join("existing.md");
+        let added_file = root.join("added.md");
+        fs::write(&existing_file, "original").unwrap();
+        let preferences = save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("root-1".into()),
+                path: root.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![ArtifactCategory::Document],
+                project_id: None,
+            }],
+        )
+        .unwrap();
+        let adopted = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                candidates: vec![candidate("root-1", &existing_file)],
+                selected_indices: vec![0],
+            },
+        )
+        .unwrap();
+        let original = adopted[0].clone();
+
+        fs::write(&existing_file, "changed contents").unwrap();
+        fs::write(&added_file, "new").unwrap();
+        let incremental = scan_incremental_controlled(
+            "mixed-rollback-scan".into(),
+            preferences.roots,
+            adopted,
+            ScanLimits::default(),
+            || false,
+            |_, _, _| {},
+        );
+        let added = incremental
+            .candidates
+            .iter()
+            .find(|change| change.kind == ArtifactChangeKind::Added)
+            .cloned()
+            .unwrap();
+        let changed = incremental
+            .candidates
+            .iter()
+            .find(|change| change.kind == ArtifactChangeKind::Changed)
+            .cloned()
+            .unwrap();
+
+        fs::remove_file(&existing_file).unwrap();
+        let error = adopt_changes(
+            &state,
+            AdoptArtifactChangesRequest {
+                candidates: vec![added, changed],
+                selected_indices: vec![0, 1],
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("unavailable"));
+
+        let conn = state.conn.lock().unwrap();
+        assert_eq!(helpers::db_count(&conn, DbTable::Artifact).unwrap(), 1);
+        assert!(!artifact_path_exists(&conn, &added_file).unwrap());
+        let persisted = get_artifact(&conn, &original.id).unwrap().unwrap();
+        assert_eq!(persisted.size_bytes, original.size_bytes);
+        assert_eq!(persisted.modified_at, original.modified_at);
+        assert_eq!(persisted.updated_at, original.updated_at);
+    }
+
+    #[test]
     fn adoption_rejects_out_of_root_and_out_of_range_candidates() {
         let (temp, state) = state();
         let root = temp.path().join("root");
@@ -695,6 +924,7 @@ mod tests {
                 source: "Codex".into(),
                 enabled: true,
                 categories: vec![ArtifactCategory::Document],
+                project_id: None,
             }],
         )
         .unwrap();
@@ -720,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn health_refresh_keeps_missing_records_and_detects_type_changes() {
+    fn health_refresh_removes_missing_records_and_keeps_type_changed_records() {
         let (temp, state) = state();
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -734,6 +964,7 @@ mod tests {
                 source: "Codex".into(),
                 enabled: true,
                 categories: vec![ArtifactCategory::Document],
+                project_id: None,
             }],
         )
         .unwrap();
@@ -745,14 +976,71 @@ mod tests {
             },
         )
         .unwrap();
+        let id = &adopted[0].id;
 
         fs::remove_file(&file).unwrap();
-        let refreshed = refresh_artifact_health(&state, vec![adopted[0].id.clone()]).unwrap();
-        assert_eq!(refreshed[0].status, ArtifactStatus::Missing);
-
         fs::create_dir(&file).unwrap();
-        let refreshed = refresh_artifact_health(&state, vec![adopted[0].id.clone()]).unwrap();
+        let refreshed = refresh_artifact_health(&state, vec![id.clone()]).unwrap();
         assert_eq!(refreshed[0].status, ArtifactStatus::TypeChanged);
+        let conn = state.conn.lock().unwrap();
+        assert!(get_artifact(&conn, id).unwrap().is_some());
+        drop(conn);
+
+        fs::remove_dir(&file).unwrap();
+        let refreshed = refresh_artifact_health(&state, vec![id.clone()]).unwrap();
+        assert_eq!(refreshed[0].status, ArtifactStatus::Missing);
+        let conn = state.conn.lock().unwrap();
+        assert!(get_artifact(&conn, id).unwrap().is_none());
+    }
+
+    #[test]
+    fn health_refresh_preserves_file_metadata_until_a_change_is_adopted() {
+        let (temp, state) = state();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("candidate.md");
+        fs::write(&file, "original").unwrap();
+        let preferences = save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("root-1".into()),
+                path: root.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![ArtifactCategory::Document],
+                project_id: None,
+            }],
+        )
+        .unwrap();
+        let adopted = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                candidates: vec![candidate("root-1", &file)],
+                selected_indices: vec![0],
+            },
+        )
+        .unwrap();
+        let original_size = adopted[0].size_bytes;
+        let original_modified = adopted[0].modified_at.clone();
+
+        fs::write(&file, "changed contents").unwrap();
+        let refreshed = refresh_artifact_health(&state, vec![adopted[0].id.clone()]).unwrap();
+        assert_eq!(refreshed[0].status, ArtifactStatus::Healthy);
+        assert_eq!(refreshed[0].size_bytes, original_size);
+        assert_eq!(refreshed[0].modified_at, original_modified);
+
+        let incremental = scan_incremental_controlled(
+            "health-refresh-incremental".into(),
+            preferences.roots,
+            refreshed,
+            ScanLimits::default(),
+            || false,
+            |_, _, _| {},
+        );
+        assert!(incremental
+            .candidates
+            .iter()
+            .any(|change| change.kind == ArtifactChangeKind::Changed));
     }
 
     #[test]
@@ -770,6 +1058,7 @@ mod tests {
                 source: "Codex".into(),
                 enabled: true,
                 categories: vec![ArtifactCategory::Document],
+                project_id: None,
             }],
         )
         .unwrap();
@@ -828,6 +1117,7 @@ mod tests {
                     ArtifactCategory::Data,
                     ArtifactCategory::Archive,
                 ],
+                project_id: None,
             }],
         )
         .unwrap();
@@ -838,7 +1128,7 @@ mod tests {
             HashSet::new(),
             ScanLimits::default(),
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert!(scan.complete);
         assert_eq!(scan.candidates.len(), 5);
@@ -876,17 +1166,43 @@ mod tests {
         );
         let repeated = scan_roots_controlled(
             "workflow-rescan".into(),
-            preferences.roots,
+            preferences.roots.clone(),
             existing,
             ScanLimits::default(),
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert_eq!(repeated.candidates.len(), 5);
         assert!(repeated
             .candidates
             .iter()
             .all(|candidate| candidate.already_exists && !candidate.adoptable));
+
+        fs::write(root_path.join("document.md"), "document changed").unwrap();
+        let incremental = scan_incremental_controlled(
+            "workflow-incremental".into(),
+            preferences.roots,
+            adopted.clone(),
+            ScanLimits::default(),
+            || false,
+            |_, _, _| {},
+        );
+        let changed_index = incremental
+            .candidates
+            .iter()
+            .position(|change| {
+                change.kind == ArtifactChangeKind::Changed && change.candidate.name == "document.md"
+            })
+            .unwrap();
+        let changed = adopt_changes(
+            &state,
+            AdoptArtifactChangesRequest {
+                candidates: incremental.candidates,
+                selected_indices: vec![changed_index],
+            },
+        )
+        .unwrap();
+        assert_eq!(changed[0].size_bytes, 16);
 
         let removed = adopted
             .iter()
@@ -895,7 +1211,94 @@ mod tests {
         assert!(remove_artifact(&state, &removed.id).unwrap());
         assert_eq!(
             fs::read(root_path.join("document.md")).unwrap(),
-            b"document"
+            b"document changed"
         );
+    }
+
+    #[test]
+    fn adopting_a_changed_file_preserves_user_managed_metadata() {
+        let (temp, state) = state();
+        let root_path = temp.path().join("metadata");
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("document.md"), "original").unwrap();
+        let preferences = save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("metadata-root".into()),
+                path: root_path.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![ArtifactCategory::Document],
+                project_id: None,
+            }],
+        )
+        .unwrap();
+        let scan = scan_roots_controlled(
+            "metadata-initial".into(),
+            preferences.roots.clone(),
+            HashSet::new(),
+            ScanLimits::default(),
+            || false,
+            |_, _, _| {},
+        );
+        let adopted = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                selected_indices: vec![0],
+                candidates: scan.candidates,
+            },
+        )
+        .unwrap();
+        let project = create_project(
+            &state,
+            ArtifactProjectInput {
+                name: "Manual project".into(),
+                description: String::new(),
+                color: None,
+            },
+        )
+        .unwrap();
+        let managed = update_artifact_metadata(
+            &state,
+            UpdateArtifactMetadataRequest {
+                id: adopted[0].id.clone(),
+                project_id: Some(project.id.clone()),
+                tags: vec!["keep".into()],
+                note: "Preserve this note".into(),
+                is_favorite: true,
+            },
+        )
+        .unwrap();
+
+        fs::write(root_path.join("document.md"), "changed contents").unwrap();
+        let incremental = scan_incremental_controlled(
+            "metadata-incremental".into(),
+            preferences.roots,
+            vec![managed],
+            ScanLimits::default(),
+            || false,
+            |_, _, _| {},
+        );
+        let changed_index = incremental
+            .candidates
+            .iter()
+            .position(|change| change.kind == ArtifactChangeKind::Changed)
+            .unwrap();
+        let refreshed = adopt_changes(
+            &state,
+            AdoptArtifactChangesRequest {
+                candidates: incremental.candidates,
+                selected_indices: vec![changed_index],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            refreshed[0].project_id.as_deref(),
+            Some(project.id.as_str())
+        );
+        assert_eq!(refreshed[0].tags, vec!["keep"]);
+        assert_eq!(refreshed[0].note, "Preserve this note");
+        assert!(refreshed[0].is_favorite);
     }
 }

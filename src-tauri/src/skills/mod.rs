@@ -1,4 +1,9 @@
 pub mod adapter;
 pub mod commands;
+pub mod path_service;
 pub mod store;
 pub mod types;
+pub mod workspace_commands;
+pub mod workspace_scanner;
+pub mod workspace_store;
+pub mod workspace_types;

@@ -24,6 +24,28 @@ export interface Skill {
   updated_at: string
 }
 
+export interface SkillHealthCheckResult {
+  checked: Skill[]
+  removedIds: string[]
+}
+
+export interface ScannedSkill {
+  skillId: string
+  projectId: string
+  projectName: string
+  projectPath: string
+  skillName: string
+  skillPath: string
+  skillFilePath: string
+}
+
+export interface SkillScanProject {
+  projectId: string
+  projectName: string
+  projectPath: string
+  skills: ScannedSkill[]
+}
+
 export interface SkillScanCandidate {
   name: string
   description?: string
@@ -36,6 +58,7 @@ export interface SkillScanCandidate {
 }
 
 export interface SkillScanResult {
+  projects: SkillScanProject[]
   candidates: SkillScanCandidate[]
   warnings: string[]
   roots: string[]

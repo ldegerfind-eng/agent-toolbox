@@ -8,7 +8,7 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: invokeMock,
 }))
 
-import { adoptScannedSkills, checkSkillHealth, getSkillTargetRoots, inspectSkillPath, scanSkillInventory } from './skillsApi'
+import { adoptScannedSkills, checkSkillHealth, deleteSkills, getSkillTargetRoots, inspectSkillPath, openScannedSkillLocation, scanSkillInventory } from './skillsApi'
 
 describe('skills scan service contract', () => {
   beforeEach(() => {
@@ -23,6 +23,22 @@ describe('skills scan service contract', () => {
     expect(invokeMock).toHaveBeenCalledWith('scan_skill_inventory', {
       scanId: 'scan-1',
       scope: { mode: 'selectedRoots', roots: ['D:\\work\\project'] },
+    })
+  })
+
+  it('opens project and Skill directories through the scan command', async () => {
+    invokeMock.mockResolvedValue(undefined)
+
+    await openScannedSkillLocation('D:\\work\\project', false)
+    expect(invokeMock).toHaveBeenLastCalledWith('open_scanned_skill_location', {
+      path: 'D:\\work\\project',
+      reveal: false,
+    })
+
+    await openScannedSkillLocation('D:\\work\\project\\skills\\review', false)
+    expect(invokeMock).toHaveBeenLastCalledWith('open_scanned_skill_location', {
+      path: 'D:\\work\\project\\skills\\review',
+      reveal: false,
     })
   })
 
@@ -52,13 +68,21 @@ describe('skills scan service contract', () => {
     })
   })
 
-  it('loads target roots and checks requested Skill health', async () => {
-    invokeMock.mockResolvedValue([])
+  it('deletes a selected batch through the dedicated command', async () => {
+    invokeMock.mockResolvedValue(['skill-1', 'skill-2'])
+
+    await expect(deleteSkills(['skill-1', 'skill-2'])).resolves.toEqual(['skill-1', 'skill-2'])
+    expect(invokeMock).toHaveBeenCalledWith('delete_skills', { ids: ['skill-1', 'skill-2'] })
+  })
+
+  it('loads target roots and returns structured requested Skill health', async () => {
+    const result = { checked: [{ id: 'skill-1' }], removedIds: ['skill-2'] }
+    invokeMock.mockResolvedValue(result)
 
     await getSkillTargetRoots()
     expect(invokeMock).toHaveBeenCalledWith('get_skill_target_roots')
 
-    await checkSkillHealth(['skill-1'])
+    await expect(checkSkillHealth(['skill-1'])).resolves.toEqual(result)
     expect(invokeMock).toHaveBeenCalledWith('check_skill_health', { ids: ['skill-1'] })
   })
 })

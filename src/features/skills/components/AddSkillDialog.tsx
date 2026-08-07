@@ -326,8 +326,21 @@ function getSkillSourcePath(skill: Skill | null | undefined, fallbackPath?: stri
   return skill?.source_url || skill?.central_path || fallbackPath || ''
 }
 
+function safeDirectoryName(name: string) {
+  const unsafeCharacters = new Set(['<', '>', ':', '"', '/', '\\', '|', '?', '*'])
+  const value = Array.from(name.trim())
+    .map((character) => unsafeCharacters.has(character) || character.charCodeAt(0) <= 0x1f ? '-' : character)
+    .join('')
+    .replace(/\s*-\s*/g, '-')
+    .replace(/[. ]+$/, '')
+    .replace(/-+/g, '-')
+    .trim()
+  const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value)
+  return value && value !== '.' && value !== '..' && !reserved ? value : 'skill'
+}
+
 function joinPath(root: string, name: string) {
-  return `${root.replace(/[\\/]+$/, '')}\\${name}`
+  return `${root.replace(/[\\/]+$/, '')}\\${safeDirectoryName(name)}`
 }
 
 function isPathWithin(path: string | undefined, root: string) {

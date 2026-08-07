@@ -99,7 +99,7 @@ describe('AddSkillDialog', () => {
     expect(screen.getByPlaceholderText('my-code-review-skill')).toHaveValue('dropped-pack')
   })
 
-  it('builds a Git deployment target under a configured Skill root', async () => {
+  it('keeps a display name while generating a safe Git deployment directory', async () => {
     const user = userEvent.setup()
     const onSubmit = vi.fn().mockResolvedValue(undefined)
     getSkillTargetRootsMock.mockResolvedValue(['D:\\workspace\\.agents\\skills'])
@@ -110,17 +110,19 @@ describe('AddSkillDialog', () => {
     await user.click(screen.getByRole('option', { name: 'Git' }))
     await waitFor(() => expect(getSkillTargetRootsMock).toHaveBeenCalled())
 
-    await user.type(screen.getByPlaceholderText('my-code-review-skill'), 'repo-review')
+    await user.type(screen.getByPlaceholderText('my-code-review-skill'), 'repo review / API: security')
     await user.type(screen.getByPlaceholderText('https://github.com/user/skill-repo'), 'https://github.com/example/repo-review.git')
     await user.selectOptions(screen.getByRole('combobox', { name: '同步目标根目录' }), 'D:\\workspace\\.agents\\skills')
 
-    expect(screen.getByPlaceholderText('选择目标根目录后自动生成')).toHaveValue('D:\\workspace\\.agents\\skills\\repo-review')
+    expect(screen.getByPlaceholderText('my-code-review-skill')).toHaveValue('repo review / API: security')
+    expect(screen.getByPlaceholderText('选择目标根目录后自动生成')).toHaveValue('D:\\workspace\\.agents\\skills\\repo review-API-security')
     await user.click(screen.getByRole('button', { name: '保存' }))
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'repo review / API: security',
       source_type: 'git',
       source_url: 'https://github.com/example/repo-review.git',
-      target_path: 'D:\\workspace\\.agents\\skills\\repo-review',
+      target_path: 'D:\\workspace\\.agents\\skills\\repo review-API-security',
     })))
   })
 })

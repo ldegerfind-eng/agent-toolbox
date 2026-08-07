@@ -163,7 +163,7 @@ pub fn scan_roots_controlled<C, P>(
 ) -> ArtifactScanResult
 where
     C: Fn() -> bool,
-    P: FnMut(usize, String),
+    P: FnMut(usize, usize, String),
 {
     let started = Instant::now();
     let mut result = ArtifactScanResult {
@@ -319,12 +319,15 @@ where
                     }
                 };
                 let path = entry.path();
+                let current_name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("entry")
+                    .to_string();
                 progress(
                     result.checked_entries,
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("entry")
-                        .to_string(),
+                    result.candidates.len(),
+                    current_name.clone(),
                 );
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
@@ -436,6 +439,11 @@ where
                     adoptable: !already_exists && !duplicate,
                     warning,
                 });
+                progress(
+                    result.checked_entries,
+                    result.candidates.len(),
+                    current_name,
+                );
             }
 
             if stopped_by_limit || result.cancelled {
@@ -505,6 +513,7 @@ mod tests {
                 ArtifactCategory::Data,
                 ArtifactCategory::Archive,
             ],
+            project_id: None,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         }
@@ -554,7 +563,7 @@ mod tests {
             HashSet::new(),
             ScanLimits::default(),
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
 
         assert!(result.candidates.is_empty());
@@ -570,17 +579,34 @@ mod tests {
         fs::create_dir(temp.0.join("nested")).unwrap();
         fs::write(temp.0.join("nested").join("readme.md"), b"doc").unwrap();
 
+        let mut progress_updates = Vec::new();
         let result = scan_roots_controlled(
             "scan".into(),
             vec![root(&temp.0)],
             HashSet::new(),
             ScanLimits::default(),
             || false,
-            |_, _| {},
+            |checked, candidates, current| {
+                progress_updates.push((checked, candidates, current));
+            },
         );
 
         assert!(result.complete);
         assert_eq!(result.candidates.len(), 2);
+        assert_eq!(
+            progress_updates
+                .iter()
+                .map(|(_, candidates, _)| *candidates)
+                .max(),
+            Some(2)
+        );
+        assert_eq!(
+            progress_updates
+                .iter()
+                .map(|(checked, _, _)| *checked)
+                .max(),
+            Some(result.checked_entries)
+        );
         assert!(result
             .candidates
             .iter()
@@ -601,7 +627,7 @@ mod tests {
                 ..ScanLimits::default()
             },
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert!(!limited.complete);
         assert_eq!(limited.candidates.len(), 1);
@@ -617,7 +643,7 @@ mod tests {
             HashSet::new(),
             ScanLimits::default(),
             || checks.fetch_add(1, Ordering::Relaxed) > 1,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert!(cancelled.cancelled);
         assert!(!cancelled.complete);
@@ -635,7 +661,7 @@ mod tests {
             HashSet::new(),
             ScanLimits::default(),
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert_eq!(result.candidates.len(), 1);
         assert!(!result.complete);
@@ -658,7 +684,7 @@ mod tests {
                 ..ScanLimits::default()
             },
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert!(!size_limited.complete);
         assert!(size_limited
@@ -675,7 +701,7 @@ mod tests {
                 ..ScanLimits::default()
             },
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert!(entry_limited
             .warnings
@@ -691,7 +717,7 @@ mod tests {
                 ..ScanLimits::default()
             },
             || false,
-            |_, _| {},
+            |_, _, _| {},
         );
         assert!(duration_limited
             .warnings

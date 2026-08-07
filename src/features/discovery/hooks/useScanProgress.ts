@@ -6,6 +6,7 @@ export interface ScanProgress {
   scanId: string
   domain: 'tools' | 'skills' | 'mcp' | 'artifacts'
   scanned: number
+  candidates?: number
   currentPath: string
   phase: string
 }
@@ -35,7 +36,14 @@ export function useScanProgress(domain: ScanProgress['domain']) {
   const begin = useCallback(() => {
     const id = globalThis.crypto?.randomUUID?.() ?? `${domain}-${Date.now()}-${Math.random().toString(36).slice(2)}`
     activeId.current = id
-    setProgress({ scanId: id, domain, scanned: 0, currentPath: '', phase: 'starting' })
+    setProgress({
+      scanId: id,
+      domain,
+      scanned: 0,
+      candidates: domain === 'artifacts' ? 0 : undefined,
+      currentPath: '',
+      phase: 'starting',
+    })
     setCancelling(false)
     return id
   }, [domain])

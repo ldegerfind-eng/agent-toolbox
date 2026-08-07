@@ -513,7 +513,7 @@ pub async fn scan_agents(
     let worker_app = app.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let mut progress = |path: &std::path::Path, scanned: usize| {
-            if scanned == 1 || scanned % 25 == 0 {
+            if scanned == 1 || scanned.is_multiple_of(25) {
                 crate::scan::emit_progress(
                     &worker_app,
                     &worker_id,
@@ -549,7 +549,7 @@ pub async fn scan_agent_presets(
     let worker_app = app.clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let mut progress = |path: &std::path::Path, scanned: usize| {
-            if scanned == 1 || scanned % 25 == 0 {
+            if scanned == 1 || scanned.is_multiple_of(25) {
                 crate::scan::emit_progress(
                     &worker_app,
                     &worker_id,
