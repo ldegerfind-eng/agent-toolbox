@@ -618,12 +618,7 @@ pub fn refresh_artifact_health(
 
     for artifact in &mut artifacts {
         let status = status_for_artifact(artifact, &preferences.roots);
-        if status == ArtifactStatus::Missing {
-            helpers::db_delete(&conn, DbTable::Artifact, &artifact.id)?;
-            artifact.status = ArtifactStatus::Missing;
-        } else {
-            update_artifact_status(&conn, artifact, status)?;
-        }
+        update_artifact_status(&conn, artifact, status)?;
     }
     Ok(artifacts)
 }
@@ -950,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn health_refresh_removes_missing_records_and_keeps_type_changed_records() {
+    fn health_refresh_keeps_missing_and_type_changed_records() {
         let (temp, state) = state();
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -990,7 +985,7 @@ mod tests {
         let refreshed = refresh_artifact_health(&state, vec![id.clone()]).unwrap();
         assert_eq!(refreshed[0].status, ArtifactStatus::Missing);
         let conn = state.conn.lock().unwrap();
-        assert!(get_artifact(&conn, id).unwrap().is_none());
+        assert!(get_artifact(&conn, id).unwrap().is_some());
     }
 
     #[test]
@@ -1300,5 +1295,57 @@ mod tests {
         assert_eq!(refreshed[0].tags, vec!["keep"]);
         assert_eq!(refreshed[0].note, "Preserve this note");
         assert!(refreshed[0].is_favorite);
+    }
+
+    #[test]
+    fn adoption_assigns_scan_root_project_id_to_new_artifacts() {
+        let (temp, state) = state();
+        let root_path = temp.path().join("root-with-project");
+        fs::create_dir(&root_path).unwrap();
+        fs::write(root_path.join("document.md"), "document").unwrap();
+
+        let project = crate::artifacts::project_store::create_project(
+            &state,
+            super::super::types::ArtifactProjectInput {
+                name: "Project A".into(),
+                description: String::new(),
+                color: Some("#FF0000".into()),
+            },
+        )
+        .unwrap();
+
+        let preferences = save_artifact_preferences(
+            &state,
+            vec![ArtifactScanRootInput {
+                id: Some("root-with-project".into()),
+                path: root_path.to_string_lossy().to_string(),
+                source: "Codex".into(),
+                enabled: true,
+                categories: vec![ArtifactCategory::Document],
+                project_id: Some(project.id.clone()),
+            }],
+        )
+        .unwrap();
+
+        let scan = scan_roots_controlled(
+            "project-adoption-scan".into(),
+            preferences.roots.clone(),
+            HashSet::new(),
+            ScanLimits::default(),
+            || false,
+            |_, _, _| {},
+        );
+
+        let adopted = adopt_candidates(
+            &state,
+            AdoptArtifactCandidatesRequest {
+                selected_indices: vec![0],
+                candidates: scan.candidates,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].project_id.as_deref(), Some(project.id.as_str()));
     }
 }
