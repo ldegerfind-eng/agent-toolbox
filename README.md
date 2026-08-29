@@ -2,7 +2,7 @@
 
 Agent Toolbox 是一个本地优先的 AI 工具管理桌面应用，用于统一管理 AI 应用、Agent Skills 和 MCP Server 配置。项目基于 Tauri 2、React、TypeScript、Rust 和 SQLite 构建。
 
-> 当前版本：`v0.1.0 Preview`。现阶段以 Windows 为主要支持平台，macOS 与 Linux 支持仍在完善中。
+> 当前版本：`v0.2.0`。现阶段以 Windows 为主要支持平台，macOS 与 Linux 支持仍在完善中。
 
 ## 界面预览
 
