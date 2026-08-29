@@ -10,15 +10,7 @@ import { Switch } from '@/components/ui/switch'
 import type { ArtifactCategory, ArtifactScanRootInput, ArtifactPreferences, ArtifactProject } from '../types'
 import type { ArtifactCopy } from '../copy'
 
-const categoryOptions: { value: ArtifactCategory; label: string }[] = [
-  { value: 'image', label: '图片' },
-  { value: 'document', label: '文档' },
-  { value: 'code', label: '代码' },
-  { value: 'data', label: '数据' },
-  { value: 'archive', label: '压缩包' },
-]
-
-const sourcePresets = ['Codex', 'Claude', 'Cursor', 'ChatGPT', 'OpenCode', 'Windsurf', '共享', '未知来源']
+const categoryValues: ArtifactCategory[] = ['image', 'document', 'code', 'data', 'archive']
 
 interface Props {
   open: boolean
@@ -43,6 +35,14 @@ export default function ArtifactRootsDialog({
 }: Props) {
   const listId = useId()
   const [roots, setRoots] = useState<ArtifactScanRootInput[]>([])
+  const categoryOptions: { value: ArtifactCategory; label: string }[] = [
+    { value: 'image', label: copy.imageCategory },
+    { value: 'document', label: copy.documentCategory },
+    { value: 'code', label: copy.codeCategory },
+    { value: 'data', label: copy.dataCategory },
+    { value: 'archive', label: copy.archiveCategory },
+  ]
+  const sourcePresets = ['Codex', 'Claude', 'Cursor', 'ChatGPT', 'OpenCode', 'Windsurf', copy.sharedSource, copy.unknownSource]
 
   useEffect(() => {
     if (open) {
@@ -74,7 +74,7 @@ export default function ArtifactRootsDialog({
           path: selected,
           source: 'Codex',
           enabled: true,
-          categories: categoryOptions.map((option) => option.value),
+          categories: [...categoryValues],
         }]
       })
     } catch {

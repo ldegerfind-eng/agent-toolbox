@@ -171,6 +171,20 @@ describe('ArtifactsPage', () => {
     expect(screen.getByText(/不会删除、移动或修改原始文件/)).toBeInTheDocument()
   })
 
+  it('renders artifact types, table headers, and pagination in English', async () => {
+    await i18n.changeLanguage('en-US')
+    getArtifactsMock.mockResolvedValue({ items: [artifact], total: 51, page: 1, pageSize: 50, sources: ['Codex'] })
+
+    render(<ArtifactsPage />)
+
+    expect(await screen.findByText('result.md')).toBeInTheDocument()
+    expect(screen.getAllByText('Document')).toHaveLength(2)
+    expect(screen.getByText('Artifact')).toBeInTheDocument()
+    expect(screen.getByText('Type')).toBeInTheDocument()
+    expect(screen.getByText('Actions')).toBeInTheDocument()
+    expect(screen.getByRole('navigation', { name: 'Pagination' })).toBeInTheDocument()
+  })
+
   it('removes a missing record from the list after checking file status', async () => {
     const user = userEvent.setup()
     let items: Artifact[] = [artifact]
@@ -231,7 +245,7 @@ describe('ArtifactsPage', () => {
     render(<ArtifactsPage />)
 
     const name = await screen.findByText('result.md')
-    const list = screen.getByText('Actions').closest('section')
+    const list = screen.getByText('操作').closest('section')
     const workspace = list?.closest('.artifact-workspace')
     expect(name.closest('article')).toHaveClass('artifact-row')
     expect(list).toHaveClass('artifact-list')

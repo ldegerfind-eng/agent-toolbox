@@ -112,4 +112,34 @@ describe('ArtifactRootsDialog', () => {
       expect.objectContaining({ id: 'root-1', projectId: undefined }),
     ]))
   })
+
+  it('renders category and source presets in the selected language', () => {
+    render(
+      <ArtifactRootsDialog
+        open
+        preferences={{
+          roots: [{
+            id: 'root-1',
+            path: 'D:\\artifacts',
+            source: 'Codex',
+            enabled: true,
+            categories: ['image', 'document', 'code', 'data', 'archive'],
+            createdAt: '2026-01-01T00:00:00Z',
+            updatedAt: '2026-01-01T00:00:00Z',
+          }],
+        }}
+        copy={getArtifactCopy('en-US')}
+        busy={false}
+        desktopAvailable
+        onOpenChange={vi.fn()}
+        onSave={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Image')).toBeInTheDocument()
+    expect(screen.getByText('Document')).toBeInTheDocument()
+    expect(screen.getByText('Archive')).toBeInTheDocument()
+    expect(document.querySelector('option[value="Shared"]')).toBeInTheDocument()
+    expect(document.querySelector('option[value="Unknown source"]')).toBeInTheDocument()
+  })
 })

@@ -415,7 +415,7 @@ export default function ArtifactsPage() {
                 label={copy.allCategories}
                 value={query.categories[0] ?? 'all'}
                 onChange={(value) => setQuery({ categories: value === 'all' ? [] : [value as ArtifactCategory] })}
-                options={[['all', copy.allCategories], ['image', 'Image'], ['document', 'Document'], ['code', 'Code'], ['data', 'Data'], ['archive', 'Archive']]}
+                options={[['all', copy.allCategories], ['image', copy.imageCategory], ['document', copy.documentCategory], ['code', copy.codeCategory], ['data', copy.dataCategory], ['archive', copy.archiveCategory]]}
               />
               <Input
                 aria-label={copy.tagFilter}
@@ -475,7 +475,7 @@ export default function ArtifactsPage() {
           ) : (
             <section className="artifact-list overflow-hidden rounded-lg border border-border bg-bg-card" aria-label={copy.title}>
               <div className="artifact-list-header grid-cols-[minmax(260px,1fr)_110px_130px_130px_190px] gap-4 border-b border-border bg-bg-hover/40 px-4 py-2 text-xs font-medium uppercase tracking-wider text-text-muted">
-                <span>Artifact</span><span>Type</span><span>Source</span><span>Status</span><span className="text-right">Actions</span>
+                <span>{copy.artifactColumn}</span><span>{copy.typeColumn}</span><span>{copy.sourceColumn}</span><span>{copy.statusColumn}</span><span className="text-right">{copy.actionsColumn}</span>
               </div>
               <div className="divide-y divide-border">
                 {artifacts.map((artifact) => (
@@ -498,7 +498,7 @@ export default function ArtifactsPage() {
           )}
 
           {totalPages > 1 && (
-            <nav className="flex items-center justify-end gap-3" aria-label="Pagination">
+            <nav className="flex items-center justify-end gap-3" aria-label={copy.pagination}>
               <Button variant="outline" disabled={query.page <= 1} onClick={() => setQuery({ page: query.page - 1 })}>{copy.previous}</Button>
               <span className="text-sm tabular-nums text-text-muted">{query.page} / {totalPages}</span>
               <Button variant="outline" disabled={query.page >= totalPages} onClick={() => setQuery({ page: query.page + 1 })}>{copy.next}</Button>
@@ -597,7 +597,7 @@ function ArtifactRow({ artifact, copy, desktopAvailable, refreshing, onCopy, onR
           <p className="mt-1 text-xs tabular-nums text-text-muted">{formatBytes(artifact.sizeBytes)} · {formatDate(artifact.modifiedAt)}</p>
         </div>
       </div>
-      <Badge variant="outline" className="w-fit">{artifact.category}</Badge>
+      <Badge variant="outline" className="w-fit">{categoryLabel(artifact.category, copy)}</Badge>
       <span className="truncate text-sm text-text-secondary">{artifact.source}</span>
       <StatusBadge status={artifact.status} copy={copy} />
       <div className="artifact-row-actions flex flex-wrap justify-start gap-1">
@@ -631,6 +631,14 @@ function categoryIcon(category: ArtifactCategory) {
   if (category === 'code') return Code2
   if (category === 'data') return Database
   return Archive
+}
+
+function categoryLabel(category: ArtifactCategory, copy: ReturnType<typeof getArtifactCopy>) {
+  if (category === 'image') return copy.imageCategory
+  if (category === 'document') return copy.documentCategory
+  if (category === 'code') return copy.codeCategory
+  if (category === 'data') return copy.dataCategory
+  return copy.archiveCategory
 }
 
 function formatBytes(bytes: number) {
