@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SkillPackageDialog from './SkillPackageDialog'
 
 const api = vi.hoisted(() => ({
@@ -8,12 +8,18 @@ const api = vi.hoisted(() => ({
   readSkillPackageFile: vi.fn(),
   writeSkillPackageFile: vi.fn(),
 }))
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../services/skillsApi', () => ({
   ...api,
 }))
+vi.mock('sonner', () => ({ toast }))
 
 describe('SkillPackageDialog', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
   it('opens the Skill guide and saves editable package files', async () => {
     const user = userEvent.setup()
     api.listSkillPackageFiles.mockResolvedValue([
@@ -47,5 +53,20 @@ describe('SkillPackageDialog', () => {
 
     expect(api.writeSkillPackageFile).toHaveBeenCalledWith('skill-1', 'scripts/helper.ts', 'export const value = 2;')
     expect(onSkillUpdated).toHaveBeenCalled()
+  })
+
+  it('explains that saving a Git Skill only updates the central checkout', async () => {
+    const user = userEvent.setup()
+    api.listSkillPackageFiles.mockResolvedValue([{ path: 'SKILL.md', is_dir: false, editable: true }])
+    api.readSkillPackageFile.mockResolvedValue('# Skill')
+    api.writeSkillPackageFile.mockResolvedValue({ id: 'skill-1', name: 'git-pack', source_type: 'git' })
+    const onSkillUpdated = vi.fn()
+
+    render(<SkillPackageDialog skill={{ id: 'skill-1', name: 'git-pack', source_type: 'git' } as any} onClose={vi.fn()} onSkillUpdated={onSkillUpdated} />)
+    await screen.findByDisplayValue('# Skill')
+    await user.click(screen.getByRole('button', { name: '保存文件' }))
+
+    expect(onSkillUpdated).toHaveBeenCalledBefore(toast.success)
+    expect(toast.success).toHaveBeenCalledWith('已保存 SKILL.md。中央检出已保存，需要同步到目标')
   })
 })

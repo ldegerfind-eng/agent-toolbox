@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -34,25 +35,61 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
 ];
 const MAX_SCANNED_DIRECTORIES: usize = 100_000;
 const MAX_SCANNED_SKILLS: usize = 5_000;
+const MAX_FRONTMATTER_SCAN_BYTES: u64 = 1024 * 1024;
 const UNCLASSIFIED_TOOL_KEY: &str = "workspace-unclassified";
 
 #[derive(Default)]
 pub struct SkillWorkspaceSnapshotRegistry {
-    snapshots: Mutex<HashMap<String, SkillWorkspaceSnapshot>>,
+    state: Mutex<SnapshotRegistryState>,
+}
+
+#[derive(Default)]
+struct SnapshotRegistryState {
+    snapshots: HashMap<String, SkillWorkspaceSnapshot>,
+    generation: u64,
 }
 
 impl SkillWorkspaceSnapshotRegistry {
-    pub fn replace(&self, snapshot: SkillWorkspaceSnapshot) -> Result<(), String> {
-        let mut snapshots = self.snapshots.lock().map_err(|error| error.to_string())?;
-        snapshots.clear();
-        snapshots.insert(snapshot.snapshot_id.clone(), snapshot);
+    pub fn begin_scan(&self) -> Result<u64, String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.generation = state.generation.wrapping_add(1);
+        Ok(state.generation)
+    }
+
+    pub fn invalidate(&self) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        state.generation = state.generation.wrapping_add(1);
+        state.snapshots.clear();
         Ok(())
     }
 
+    pub fn publish(
+        &self,
+        generation: u64,
+        snapshot: SkillWorkspaceSnapshot,
+    ) -> Result<bool, String> {
+        let mut state = self.state.lock().map_err(|error| error.to_string())?;
+        if state.generation != generation {
+            return Ok(false);
+        }
+        state.snapshots.clear();
+        state
+            .snapshots
+            .insert(snapshot.snapshot_id.clone(), snapshot);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub fn replace(&self, snapshot: SkillWorkspaceSnapshot) -> Result<(), String> {
+        let generation = self.begin_scan()?;
+        self.publish(generation, snapshot).map(|_| ())
+    }
+
     pub fn get(&self, snapshot_id: &str) -> Result<SkillWorkspaceSnapshot, String> {
-        self.snapshots
+        self.state
             .lock()
             .map_err(|error| error.to_string())?
+            .snapshots
             .get(snapshot_id)
             .cloned()
             .ok_or_else(|| {
@@ -64,10 +101,35 @@ impl SkillWorkspaceSnapshotRegistry {
 
 #[derive(Default)]
 struct ScanMetrics {
-    scanned_directories: usize,
+    directory_visits: usize,
+    scanned_directory_keys: HashSet<String>,
     discovered_roots: usize,
     discovered_skills: usize,
     truncated: bool,
+}
+
+impl ScanMetrics {
+    fn reached_directory_limit(&self, directory_limit: usize) -> bool {
+        self.directory_visits >= directory_limit
+    }
+
+    fn record_entry_visit(&mut self) {
+        self.directory_visits += 1;
+    }
+
+    fn record_directory_visit(&mut self, directory: &Path) {
+        self.directory_visits += 1;
+        self.record_unique_directory(directory);
+    }
+
+    fn record_unique_directory(&mut self, directory: &Path) {
+        self.scanned_directory_keys
+            .insert(normalize_path_key(directory));
+    }
+
+    fn scanned_directories(&self) -> usize {
+        self.scanned_directory_keys.len()
+    }
 }
 
 #[derive(Clone)]
@@ -91,12 +153,28 @@ pub fn scan_workspaces(
     sources: &[WorkspaceSource],
     adapters: &[AiToolAdapter],
     cancelled: impl Fn() -> bool,
+    progress: impl FnMut(usize, usize, &Path, &str),
+) -> Result<SkillWorkspaceSnapshot, String> {
+    scan_workspaces_with_directory_limit(
+        sources,
+        adapters,
+        MAX_SCANNED_DIRECTORIES,
+        cancelled,
+        progress,
+    )
+}
+
+fn scan_workspaces_with_directory_limit(
+    sources: &[WorkspaceSource],
+    adapters: &[AiToolAdapter],
+    directory_limit: usize,
+    cancelled: impl Fn() -> bool,
     mut progress: impl FnMut(usize, usize, &Path, &str),
 ) -> Result<SkillWorkspaceSnapshot, String> {
     let enabled_adapters = validated_enabled_adapters(adapters)?;
     let mut metrics = ScanMetrics::default();
     let mut warnings = Vec::new();
-    let mut projects = discover_projects(sources, &mut warnings)?;
+    let mut projects = discover_projects(sources, &mut metrics, directory_limit, &mut warnings)?;
     projects.sort_by(|left, right| {
         left.project_name
             .to_lowercase()
@@ -108,7 +186,7 @@ pub fn scan_workspaces(
     for project in projects {
         ensure_not_cancelled(&cancelled)?;
         progress(
-            metrics.scanned_directories,
+            metrics.scanned_directories(),
             metrics.discovered_skills,
             &project.project_root,
             "project",
@@ -118,6 +196,7 @@ pub fn scan_workspaces(
             &project,
             &enabled_adapters,
             &mut metrics,
+            directory_limit,
             &cancelled,
             &mut progress,
             &mut errors,
@@ -129,6 +208,7 @@ pub fn scan_workspaces(
                 &project,
                 root,
                 &mut metrics,
+                directory_limit,
                 &cancelled,
                 &mut progress,
                 &mut errors,
@@ -142,6 +222,7 @@ pub fn scan_workspaces(
     let global_skills = scan_global_skill_roots(
         &enabled_adapters,
         &mut metrics,
+        directory_limit,
         &cancelled,
         &mut progress,
         &mut warnings,
@@ -155,7 +236,7 @@ pub fn scan_workspaces(
         global_skills,
         warnings,
         complete: !metrics.truncated,
-        scanned_directories: metrics.scanned_directories,
+        scanned_directories: metrics.scanned_directories(),
     })
 }
 
@@ -181,6 +262,8 @@ fn validated_enabled_adapters(adapters: &[AiToolAdapter]) -> Result<Vec<AiToolAd
 
 fn discover_projects(
     sources: &[WorkspaceSource],
+    metrics: &mut ScanMetrics,
+    directory_limit: usize,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<DiscoveredProject>, String> {
     let mut projects = HashMap::new();
@@ -202,19 +285,46 @@ fn discover_projects(
         let candidates = match source.source_type {
             WorkspaceSourceType::ManualProject => vec![source_path.clone()],
             WorkspaceSourceType::ScanRoot => match std::fs::read_dir(&source_path) {
-                Ok(entries) => entries
-                    .flatten()
-                    .filter_map(|entry| {
-                        let file_type = entry.file_type().ok()?;
+                Ok(entries) => {
+                    let mut candidates = Vec::new();
+                    for entry in entries.flatten() {
+                        if metrics.reached_directory_limit(directory_limit) {
+                            metrics.truncated = true;
+                            warnings.push(format!(
+                                "Stopped after {directory_limit} directories while enumerating workspace projects"
+                            ));
+                            break;
+                        }
+                        metrics.record_entry_visit();
+                        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                            continue;
+                        };
+                        if is_link_or_reparse_point(&entry.path(), &metadata) {
+                            warnings.push(format!(
+                                "Ignored linked workspace project: {}",
+                                entry.path().display()
+                            ));
+                            continue;
+                        }
                         let name = entry.file_name().to_string_lossy().to_string();
-                        let is_directory = file_type.is_dir()
-                            || (file_type.is_symlink()
-                                && entry.metadata().is_ok_and(|metadata| metadata.is_dir()));
-                        (is_directory && !is_skipped_directory(&name))
-                            .then(|| resolve_real_path(&entry.path()).ok())
-                            .flatten()
-                    })
-                    .collect(),
+                        if !metadata.is_dir() || is_skipped_directory(&name) {
+                            continue;
+                        }
+                        match resolve_real_path(&entry.path()) {
+                            Ok(path) if is_descendant_or_same(&path, &source_path) => {
+                                metrics.record_unique_directory(&path);
+                                candidates.push(path)
+                            }
+                            Ok(path) => warnings.push(format!(
+                                "Ignored workspace project outside scan root: {} resolves to {}",
+                                entry.path().display(),
+                                path.display()
+                            )),
+                            Err(error) => warnings.push(error),
+                        }
+                    }
+                    candidates
+                }
                 Err(error) => {
                     warnings.push(format!(
                         "Cannot read workspace collection {}: {error}",
@@ -256,6 +366,7 @@ fn discover_tool_roots(
     project: &DiscoveredProject,
     adapters: &[AiToolAdapter],
     metrics: &mut ScanMetrics,
+    directory_limit: usize,
     cancelled: &impl Fn() -> bool,
     progress: &mut impl FnMut(usize, usize, &Path, &str),
     errors: &mut Vec<ScanError>,
@@ -269,13 +380,13 @@ fn discover_tool_roots(
         if ensure_not_cancelled(cancelled).is_err() {
             break;
         }
-        if metrics.scanned_directories >= MAX_SCANNED_DIRECTORIES {
+        if metrics.reached_directory_limit(directory_limit) {
             metrics.truncated = true;
             errors.push(scan_error(
                 &directory,
                 ScanErrorStage::ToolRoot,
                 "directory-limit",
-                format!("Stopped after {MAX_SCANNED_DIRECTORIES} directories"),
+                format!("Stopped after {directory_limit} directories"),
             ));
             break;
         }
@@ -303,9 +414,9 @@ fn discover_tool_roots(
         if !seen_directories.insert(normalize_path_key(&real_directory)) {
             continue;
         }
-        metrics.scanned_directories += 1;
+        metrics.record_directory_visit(&real_directory);
         progress(
-            metrics.scanned_directories,
+            metrics.scanned_directories(),
             metrics.discovered_skills,
             &real_directory,
             "tool-root",
@@ -385,16 +496,10 @@ fn discover_tool_roots(
             }
         };
         for entry in entries.flatten() {
-            let is_directory = entry
-                .file_type()
-                .ok()
-                .map(|file_type| {
-                    file_type.is_dir()
-                        || (file_type.is_symlink()
-                            && entry.metadata().is_ok_and(|metadata| metadata.is_dir()))
-                })
-                .unwrap_or(false);
-            if !is_directory {
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_link_or_reparse_point(&entry.path(), &metadata) || !metadata.is_dir() {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -447,6 +552,7 @@ fn scan_skill_root(
     project: &DiscoveredProject,
     root: &DiscoveredToolRoot,
     metrics: &mut ScanMetrics,
+    directory_limit: usize,
     cancelled: &impl Fn() -> bool,
     progress: &mut impl FnMut(usize, usize, &Path, &str),
     errors: &mut Vec<ScanError>,
@@ -456,6 +562,16 @@ fn scan_skill_root(
     let mut skills = Vec::new();
     while let Some(directory) = pending.pop() {
         if ensure_not_cancelled(cancelled).is_err() {
+            break;
+        }
+        if metrics.reached_directory_limit(directory_limit) {
+            metrics.truncated = true;
+            errors.push(scan_error(
+                &directory,
+                ScanErrorStage::Skill,
+                "directory-limit",
+                format!("Stopped after {directory_limit} directories"),
+            ));
             break;
         }
         if metrics.discovered_skills >= MAX_SCANNED_SKILLS {
@@ -500,15 +616,17 @@ fn scan_skill_root(
         if !seen.insert(normalize_path_key(&real_directory)) {
             continue;
         }
-        metrics.scanned_directories += 1;
+        metrics.record_directory_visit(&real_directory);
         progress(
-            metrics.scanned_directories,
+            metrics.scanned_directories(),
             metrics.discovered_skills,
             &real_directory,
             "skill",
         );
         let skill_file = real_directory.join("SKILL.md");
-        if (root.include_root_skill || real_directory != root.real_root) && skill_file.is_file() {
+        if (root.include_root_skill || real_directory != root.real_root)
+            && std::fs::symlink_metadata(&skill_file).is_ok()
+        {
             match build_project_skill(project, root, &real_directory, &skill_file) {
                 Ok(skill) => {
                     if let Some(parse_error) = &skill.parse_error {
@@ -548,17 +666,14 @@ fn scan_skill_root(
             continue;
         }
         for entry in entries.flatten() {
-            let is_directory = entry
-                .file_type()
-                .ok()
-                .map(|file_type| {
-                    file_type.is_dir()
-                        || (file_type.is_symlink()
-                            && entry.metadata().is_ok_and(|metadata| metadata.is_dir()))
-                })
-                .unwrap_or(false);
-            if is_directory {
-                pending.push(entry.path());
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if metadata.is_dir() && !is_link_or_reparse_point(&entry.path(), &metadata) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !is_skipped_directory(&name) {
+                    pending.push(entry.path());
+                }
             }
         }
     }
@@ -571,9 +686,19 @@ fn build_project_skill(
     skill_path: &Path,
     skill_file: &Path,
 ) -> Result<ProjectSkill, String> {
-    let metadata = std::fs::metadata(skill_file).map_err(|error| error.to_string())?;
+    let metadata = std::fs::symlink_metadata(skill_file).map_err(|error| error.to_string())?;
+    if is_link_or_reparse_point(skill_file, &metadata) {
+        return Err("SKILL.md must not be a symbolic link or reparse point".into());
+    }
     if !metadata.is_file() {
         return Err("SKILL.md is not a regular file".into());
+    }
+    let real_skill_file = resolve_real_path(skill_file)?;
+    if !is_descendant_or_same(&real_skill_file, skill_path) {
+        return Err(format!(
+            "SKILL.md resolves outside its Skill directory: {}",
+            real_skill_file.display()
+        ));
     }
     let folder = skill_path
         .file_name()
@@ -581,7 +706,7 @@ fn build_project_skill(
         .filter(|name| !name.is_empty())
         .ok_or("Skill folder has no valid name")?
         .to_string();
-    let parsed = parse_frontmatter(skill_file);
+    let parsed = parse_frontmatter(&real_skill_file);
     let display_name = parsed
         .name
         .clone()
@@ -609,7 +734,7 @@ fn build_project_skill(
         skill_display_name: display_name,
         skill_path: normalize_display_path(skill_path),
         real_skill_path: normalize_display_path(skill_path),
-        skill_file_path: normalize_display_path(skill_file),
+        skill_file_path: normalize_display_path(&real_skill_file),
         relative_to_project,
         relative_to_skills_root,
         description: parsed.description,
@@ -627,7 +752,7 @@ struct ParsedFrontmatter {
 }
 
 fn parse_frontmatter(skill_file: &Path) -> ParsedFrontmatter {
-    let content = match std::fs::read_to_string(skill_file) {
+    let content = match read_frontmatter_input(skill_file) {
         Ok(content) => content,
         Err(error) => {
             return ParsedFrontmatter {
@@ -722,6 +847,28 @@ fn parse_frontmatter(skill_file: &Path) -> ParsedFrontmatter {
     }
 }
 
+fn read_frontmatter_input(skill_file: &Path) -> Result<String, String> {
+    let metadata = std::fs::metadata(skill_file).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_FRONTMATTER_SCAN_BYTES {
+        return Err(format!(
+            "SKILL.md exceeds the {} byte frontmatter scan limit",
+            MAX_FRONTMATTER_SCAN_BYTES
+        ));
+    }
+    let file = std::fs::File::open(skill_file).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FRONTMATTER_SCAN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_FRONTMATTER_SCAN_BYTES {
+        return Err(format!(
+            "SKILL.md exceeds the {} byte frontmatter scan limit",
+            MAX_FRONTMATTER_SCAN_BYTES
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
 fn assemble_project(
     project: DiscoveredProject,
     roots: Vec<DiscoveredToolRoot>,
@@ -797,6 +944,7 @@ fn assemble_project(
 fn scan_global_skill_roots(
     adapters: &[AiToolAdapter],
     metrics: &mut ScanMetrics,
+    directory_limit: usize,
     cancelled: &impl Fn() -> bool,
     progress: &mut impl FnMut(usize, usize, &Path, &str),
     warnings: &mut Vec<String>,
@@ -851,6 +999,7 @@ fn scan_global_skill_roots(
             &pseudo_project,
             root,
             metrics,
+            directory_limit,
             cancelled,
             progress,
             &mut errors,
@@ -967,6 +1116,20 @@ fn is_skipped_directory(name: &str) -> bool {
         .iter()
         .any(|skipped| name.eq_ignore_ascii_case(skipped))
 }
+
+#[cfg(windows)]
+fn is_link_or_reparse_point(_path: &Path, metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_or_reparse_point(_path: &Path, metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
 fn ensure_not_cancelled(cancelled: &impl Fn() -> bool) -> Result<(), String> {
     (!cancelled())
         .then_some(())
@@ -983,7 +1146,7 @@ fn scan_error(path: &Path, stage: ScanErrorStage, code: &str, message: String) -
 
 #[cfg(test)]
 mod tests {
-    use super::scan_workspaces;
+    use super::{scan_workspaces, scan_workspaces_with_directory_limit};
     use crate::skills::workspace_types::{
         built_in_adapters, AiToolAdapter, WorkspaceSource, WorkspaceSourceType,
     };
@@ -999,6 +1162,286 @@ mod tests {
     fn skill(path: &std::path::Path, frontmatter: &str) {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("SKILL.md"), frontmatter).unwrap();
+    }
+
+    fn adapter(global_root: Option<&std::path::Path>) -> AiToolAdapter {
+        AiToolAdapter {
+            key: "test-tool".into(),
+            display_name: "Test Tool".into(),
+            project_skill_patterns: vec![".test/skills".into()],
+            global_skill_paths: global_root
+                .map(|path| vec![path.to_string_lossy().to_string()])
+                .unwrap_or_default(),
+            shared_directory: false,
+            compatible_tool_keys: vec![],
+            recursive_skills: true,
+            enabled: true,
+            custom: true,
+            order: 1,
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_directory_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    #[cfg(unix)]
+    fn create_directory_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(windows)]
+    fn create_file_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn create_file_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[test]
+    fn scan_root_ignores_first_level_directory_links_that_escape_the_root() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-scan-root-escape-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let collection = root.join("collection");
+        let outside = root.join("outside-project");
+        std::fs::create_dir_all(&collection).unwrap();
+        skill(&outside.join(".test/skills/escaped"), "---\n---\n");
+        let link = collection.join("linked-project");
+        if !create_directory_link(&link, &outside) {
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        assert_eq!(
+            super::resolve_real_path(&link).unwrap(),
+            super::resolve_real_path(&outside).unwrap()
+        );
+
+        let snapshot = scan_workspaces(
+            &[source(&collection, WorkspaceSourceType::ScanRoot)],
+            &[adapter(None)],
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert!(snapshot.projects.is_empty());
+        assert!(snapshot
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("linked workspace project")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skill_file_links_are_rejected_before_frontmatter_is_read() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-linked-skill-file-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let global_root = root.join("global");
+        let linked_skill = global_root.join("linked");
+        let outside_file = root.join("outside.md");
+        std::fs::create_dir_all(&linked_skill).unwrap();
+        std::fs::write(&outside_file, "---\nname: Escaped\n---\n").unwrap();
+        if !create_file_link(&linked_skill.join("SKILL.md"), &outside_file) {
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+
+        let snapshot = scan_workspaces(
+            &[],
+            &[adapter(Some(&global_root))],
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.global_skills.skill_count, 0);
+        assert!(snapshot.global_skills.scan_errors.iter().any(|error| {
+            error.code.as_deref() == Some("invalid-skill")
+                && error.message.contains("symbolic link or reparse point")
+        }));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn oversized_skill_file_is_not_read_for_frontmatter() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-oversized-skill-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let global_root = root.join("global");
+        let skill_root = global_root.join("large");
+        std::fs::create_dir_all(&skill_root).unwrap();
+        std::fs::write(
+            skill_root.join("SKILL.md"),
+            vec![b'x'; super::MAX_FRONTMATTER_SCAN_BYTES as usize + 1],
+        )
+        .unwrap();
+
+        let snapshot = scan_workspaces(
+            &[],
+            &[adapter(Some(&global_root))],
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.global_skills.skill_count, 1);
+        assert!(snapshot.global_skills.scan_errors.iter().any(|error| {
+            error.code.as_deref() == Some("parse")
+                && error.message.contains("frontmatter scan limit")
+        }));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skill_root_recursion_skips_known_generated_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-skipped-directories-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let global_root = root.join("global");
+        skill(&global_root.join("visible"), "---\n---\n");
+        skill(
+            &global_root.join("node_modules/hidden"),
+            "---\nname: Hidden\n---\n",
+        );
+
+        let snapshot = scan_workspaces(
+            &[],
+            &[adapter(Some(&global_root))],
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.global_skills.skill_count, 1);
+        assert_eq!(
+            snapshot.global_skills.tool_groups[0].skills[0].skill_folder_name,
+            "visible"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_skill_scan_applies_directory_limit_and_marks_snapshot_incomplete() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-project-directory-limit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let project = root.join("project");
+        skill(&project.join(".test/skills/one"), "---\n---\n");
+
+        let snapshot = scan_workspaces_with_directory_limit(
+            &[source(&project, WorkspaceSourceType::ManualProject)],
+            &[adapter(None)],
+            4,
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert!(!snapshot.complete);
+        assert_eq!(snapshot.scanned_directories, 3);
+        assert!(snapshot.projects[0]
+            .scan_errors
+            .iter()
+            .any(|error| error.code.as_deref() == Some("directory-limit")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scanned_directory_count_is_unique_across_discovery_and_skill_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-unique-directory-count-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let project = root.join("project");
+        skill(&project.join(".test/skills/one"), "---\n---\n");
+
+        let snapshot = scan_workspaces(
+            &[source(&project, WorkspaceSourceType::ManualProject)],
+            &[adapter(None)],
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.projects[0].skill_count, 1);
+        assert_eq!(snapshot.scanned_directories, 4);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn project_collection_enumeration_consumes_the_directory_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-project-enumeration-limit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let collection = root.join("collection");
+        for name in ["one", "two", "three"] {
+            std::fs::create_dir_all(collection.join(name)).unwrap();
+        }
+
+        let snapshot = scan_workspaces_with_directory_limit(
+            &[source(&collection, WorkspaceSourceType::ScanRoot)],
+            &[adapter(None)],
+            2,
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert!(!snapshot.complete);
+        assert_eq!(snapshot.scanned_directories, 2);
+        assert!(snapshot
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("enumerating workspace projects")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn global_skill_scan_applies_directory_limit_and_marks_snapshot_incomplete() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-global-directory-limit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let global_root = root.join("global");
+        skill(&global_root.join("one"), "---\n---\n");
+
+        let snapshot = scan_workspaces_with_directory_limit(
+            &[],
+            &[adapter(Some(&global_root))],
+            1,
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        assert!(!snapshot.complete);
+        assert_eq!(snapshot.scanned_directories, 1);
+        assert!(snapshot
+            .global_skills
+            .scan_errors
+            .iter()
+            .any(|error| error.code.as_deref() == Some("directory-limit")));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

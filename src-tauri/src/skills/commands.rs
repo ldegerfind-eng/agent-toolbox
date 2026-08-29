@@ -8,10 +8,15 @@ use crate::skills::types::{CreateSkillPayload, Skill, UpdateSkillPayload};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 const MANAGED_TARGET_MARKER: &str = ".agent-toolbox-managed";
 const MAX_SKILL_SCAN_DIRECTORIES: usize = 100_000;
 const MAX_SKILL_SCAN_CANDIDATES: usize = 5_000;
+const MAX_SKILL_FILE_SIZE: u64 = 1_048_576;
+const MAX_SKILL_ADOPTION_PATHS: usize = 5_000;
+const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +61,26 @@ enum SkillTraversalStop {
 }
 
 fn run_git(args: &[&str], current_dir: Option<&Path>) -> Result<String, String> {
+    let timeout = if args
+        .first()
+        .is_some_and(|command| matches!(*command, "clone" | "fetch" | "pull" | "ls-remote"))
+    {
+        GIT_NETWORK_TIMEOUT
+    } else {
+        GIT_LOCAL_TIMEOUT
+    };
+    run_git_with_timeout(args, current_dir, timeout)
+}
+
+fn run_git_with_timeout(
+    args: &[&str],
+    current_dir: Option<&Path>,
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
     let mut command = std::process::Command::new("git");
     #[cfg(windows)]
     command.args(["-c", "core.longpaths=true"]);
@@ -63,54 +88,84 @@ fn run_git(args: &[&str], current_dir: Option<&Path>) -> Result<String, String> 
     if let Some(dir) = current_dir {
         command.current_dir(dir);
     }
-    let output = command
-        .output()
-        .map_err(|e| format!("Failed to run git: {e}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
-}
-
-fn check_git_remote(current_dir: &Path) -> Result<(), String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut command = std::process::Command::new("git");
-    #[cfg(windows)]
-    command.args(["-c", "core.longpaths=true"]);
     let mut child = command
-        .args(["ls-remote", "--exit-code", "origin", "HEAD"])
-        .current_dir(current_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Failed to check Git remote: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+
+    let stdout = child.stdout.take().expect("Git stdout is piped");
+    let stderr = child.stderr.take().expect("Git stderr is piped");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::BufReader::new(stdout).read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::BufReader::new(stderr).read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
-            if status.success() {
-                return Ok(());
-            }
-            let mut stderr = String::new();
-            if let Some(mut output) = child.stderr.take() {
-                let _ = output.read_to_string(&mut stderr);
-            }
-            return Err(if stderr.trim().is_empty() {
-                "Git remote is not reachable".into()
-            } else {
-                stderr.trim().to_string()
-            });
+            break status;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("Git remote check timed out after 10 seconds".into());
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(format!(
+                "Git {} timed out after {} seconds",
+                args.first().copied().unwrap_or("command"),
+                timeout.as_secs()
+            ));
         }
         std::thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| "Failed to collect Git stdout".to_string())?;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "Failed to collect Git stderr".to_string())?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    } else {
+        let message = String::from_utf8_lossy(&stderr).trim().to_string();
+        Err(if message.is_empty() {
+            format!(
+                "Git {} failed with status {status}",
+                args.first().copied().unwrap_or("command")
+            )
+        } else {
+            message
+        })
     }
+}
+
+fn check_git_remote_branch(current_dir: &Path, branch: &str) -> Result<String, String> {
+    let reference = format!("refs/heads/{branch}");
+    let output = run_git_with_timeout(
+        &["ls-remote", "--exit-code", "origin", &reference],
+        Some(current_dir),
+        Duration::from_secs(10),
+    )
+    .map_err(|error| {
+        if error.contains("timed out") {
+            "Git remote check timed out after 10 seconds".to_string()
+        } else {
+            format!("Git remote branch {branch} is unavailable or was deleted: {error}")
+        }
+    })?;
+    output
+        .split_whitespace()
+        .next()
+        .filter(|revision| !revision.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("Git remote branch {branch} returned no revision"))
 }
 
 fn copy_directory_contents(source: &Path, target: &Path) -> Result<(), String> {
@@ -119,16 +174,44 @@ fn copy_directory_contents(source: &Path, target: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let destination = target.join(entry.file_name());
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if is_file_link(&path, file_type.is_symlink()) {
+            return Err(format!(
+                "Refusing to copy linked or reparse-point entry: {}",
+                path.display()
+            ));
+        }
         if path.file_name().is_some_and(|name| name == ".git") {
             continue;
         }
-        if path.is_dir() {
+        if file_type.is_dir() {
             copy_directory_contents(&path, &destination)?;
-        } else {
+        } else if file_type.is_file() {
             std::fs::copy(&path, &destination).map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!(
+                "Refusing to copy non-file entry: {}",
+                path.display()
+            ));
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn is_file_link(path: &Path, is_symlink: bool) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    is_symlink
+        || std::fs::symlink_metadata(path)
+            .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .unwrap_or(true)
+}
+
+#[cfg(not(windows))]
+fn is_file_link(_path: &Path, is_symlink: bool) -> bool {
+    is_symlink
 }
 
 fn validate_skill_display_name(name: &str) -> Result<(), String> {
@@ -166,6 +249,45 @@ fn validate_git_source(source_url: &str, branch: &str) -> Result<(), String> {
         })
     {
         return Err("Git branch name is invalid".into());
+    }
+    Ok(())
+}
+
+fn normalize_git_remote_url(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    let value = if let Some((authority, path)) = value.split_once(':') {
+        if authority.contains('@') && !authority.contains('/') {
+            format!("ssh://{authority}/{path}")
+        } else {
+            value.to_string()
+        }
+    } else {
+        value.to_string()
+    };
+    let mut url = url::Url::parse(&value).map_err(|_| "Git remote URL is invalid".to_string())?;
+    url.set_query(None);
+    url.set_fragment(None);
+    if matches!(
+        (url.scheme(), url.port()),
+        ("https", Some(443)) | ("ssh", Some(22))
+    ) {
+        let _ = url.set_port(None);
+    }
+    let normalized_path = url
+        .path()
+        .trim_end_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or_else(|| url.path().trim_end_matches('/'))
+        .to_string();
+    url.set_path(&normalized_path);
+    Ok(url.to_string().trim_end_matches('/').to_string())
+}
+
+fn validate_checkout_remote(current_dir: &Path, source_url: &str) -> Result<(), String> {
+    let recorded = normalize_git_remote_url(source_url)?;
+    let actual = run_git(&["config", "--get", "remote.origin.url"], Some(current_dir))?;
+    if normalize_git_remote_url(&actual)? != recorded {
+        return Err("Git checkout remote.origin.url does not match the recorded source URL".into());
     }
     Ok(())
 }
@@ -305,11 +427,65 @@ fn validate_skill_payload(
     Ok(())
 }
 
-fn replace_managed_directory(
+fn validate_existing_git_checkout_update(
+    existing: &Skill,
+    payload: &CreateSkillPayload,
+) -> Result<(), String> {
+    if payload.source_type.as_deref() != Some("git") {
+        return Ok(());
+    }
+    let checkout = PathBuf::from(shellexpand(
+        payload.central_path.as_deref().unwrap_or_default(),
+    ));
+    if !checkout.join(".git").is_dir() {
+        return Ok(());
+    }
+    let source_url = payload
+        .source_url
+        .as_deref()
+        .ok_or("Git source URL is required")?;
+    if existing.source_url.as_deref() == Some(source_url) {
+        return validate_checkout_remote(&checkout, source_url);
+    }
+    validate_checkout_remote(&checkout, source_url).map_err(|error| {
+        format!(
+            "Cannot change Git source URL for an existing checkout unless its origin already matches the new URL: {error}"
+        )
+    })
+}
+
+struct ManagedDirectoryActivation {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+impl ManagedDirectoryActivation {
+    fn commit(self) -> Result<(), String> {
+        if let Some(backup) = self.backup {
+            std::fs::remove_dir_all(&backup)
+                .map_err(|error| format!("Failed to remove synchronization backup: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn rollback(self) -> Result<(), String> {
+        if self.target.exists() {
+            std::fs::remove_dir_all(&self.target)
+                .map_err(|error| format!("Failed to remove activated Skill during rollback: {error}"))?;
+        }
+        if let Some(backup) = self.backup {
+            std::fs::rename(&backup, &self.target)
+                .map_err(|error| format!("Failed to restore synchronization backup: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn activate_managed_directory(
     source: &Path,
     target: &Path,
     allow_unmanaged: bool,
-) -> Result<(), String> {
+) -> Result<ManagedDirectoryActivation, String> {
     if target.exists() && !target.join(MANAGED_TARGET_MARKER).is_file() && !allow_unmanaged {
         return Err(format!(
             "Refusing to replace unmanaged directory {}. Move or back up the existing directory first.",
@@ -324,29 +500,61 @@ fn replace_managed_directory(
     let staging = parent.join(format!(".agent-toolbox-staging-{operation_id}"));
     let backup = parent.join(format!(".agent-toolbox-backup-{operation_id}"));
 
-    copy_directory_contents(source, &staging)?;
-    std::fs::write(
+    if let Err(error) = copy_directory_contents(source, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::write(
         staging.join(MANAGED_TARGET_MARKER),
         b"managed by Agent Toolbox\n",
-    )
-    .map_err(|error| error.to_string())?;
+    ) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error.to_string());
+    }
 
-    if target.exists() {
+    let backup = if target.exists() {
         std::fs::rename(target, &backup)
             .map_err(|error| format!("Failed to back up target: {error}"))?;
-    }
+        Some(backup)
+    } else {
+        None
+    };
     if let Err(error) = std::fs::rename(&staging, target) {
-        if backup.exists() {
-            let _ = std::fs::rename(&backup, target);
+        if let Some(backup) = &backup {
+            let _ = std::fs::rename(backup, target);
         }
         let _ = std::fs::remove_dir_all(&staging);
         return Err(format!("Failed to activate synchronized Skill: {error}"));
     }
-    if backup.exists() {
-        std::fs::remove_dir_all(&backup)
-            .map_err(|error| format!("Failed to remove synchronization backup: {error}"))?;
+    Ok(ManagedDirectoryActivation {
+        target: target.to_path_buf(),
+        backup,
+    })
+}
+
+#[cfg(test)]
+fn replace_managed_directory(
+    source: &Path,
+    target: &Path,
+    allow_unmanaged: bool,
+) -> Result<(), String> {
+    activate_managed_directory(source, target, allow_unmanaged)?.commit()
+}
+
+fn read_safe_skill_file(file: &Path) -> Result<String, String> {
+    let metadata = std::fs::symlink_metadata(&file)
+        .map_err(|error| format!("Cannot access SKILL.md: {error}"))?;
+    if !metadata.is_file() || is_file_link(&file, metadata.file_type().is_symlink()) {
+        return Err("SKILL.md must be a regular file, not a link or reparse point".into());
     }
-    Ok(())
+    if metadata.len() > MAX_SKILL_FILE_SIZE {
+        return Err("SKILL.md exceeds 1 MiB".into());
+    }
+    std::fs::read_to_string(&file).map_err(|error| format!("SKILL.md must be valid UTF-8: {error}"))
+}
+
+fn validate_safe_skill_file(root: &Path) -> Result<(), String> {
+    read_safe_skill_file(&root.join("SKILL.md")).map(|_| ())
 }
 
 #[tauri::command]
@@ -367,9 +575,7 @@ pub async fn read_skill_file(
     state: tauri::State<'_, SqliteDbState>,
     id: String,
 ) -> Result<String, String> {
-    let skill = store::load_skill(&state, &id)?.ok_or_else(|| "Skill not found".to_string())?;
-    let path = PathBuf::from(&skill.central_path).join("SKILL.md");
-    std::fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))
+    read_skill_package_file_inner(&state, &id, "SKILL.md")
 }
 
 #[tauri::command]
@@ -378,11 +584,7 @@ pub async fn write_skill_file(
     id: String,
     content: String,
 ) -> Result<Skill, String> {
-    let skill = store::load_skill(&state, &id)?.ok_or_else(|| "Skill not found".to_string())?;
-    let path = PathBuf::from(&skill.central_path).join("SKILL.md");
-    std::fs::write(&path, content)
-        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
-    store::save_synced_skill(&state, &skill)
+    write_skill_package_file_inner(&state, &id, "SKILL.md", content)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -395,10 +597,24 @@ pub struct SkillPackageEntry {
 
 fn skill_package_root(state: &SqliteDbState, id: &str) -> Result<PathBuf, String> {
     let skill = store::load_skill(state, id)?.ok_or_else(|| "Skill not found".to_string())?;
-    let root = std::fs::canonicalize(&skill.central_path)
+    let recorded_root = PathBuf::from(shellexpand(&skill.central_path));
+    let recorded_metadata = std::fs::symlink_metadata(&recorded_root)
         .map_err(|error| format!("Cannot access Skill directory: {error}"))?;
-    if !root.is_dir() {
-        return Err("Skill path is not a directory".into());
+    if !recorded_metadata.is_dir()
+        || is_file_link(&recorded_root, recorded_metadata.file_type().is_symlink())
+    {
+        return Err("Skill path is not a regular directory".into());
+    }
+    let root = std::fs::canonicalize(&recorded_root)
+        .map_err(|error| format!("Cannot access Skill directory: {error}"))?;
+    if skill.source_type == "git" {
+        let central_root = resolve_existing_ancestors(&state.app_dir.join("skills"))?;
+        let expected = resolve_existing_ancestors(&git_central_path(&central_root, &skill.id)?)?;
+        if path_key(&root) != path_key(&expected) {
+            return Err("Git Skill path does not match its managed checkout".into());
+        }
+    } else if path_key(&root) != path_key(&local_skill_package_root(&skill)?) {
+        return Err("Skill package path no longer matches its recorded source".into());
     }
     Ok(root)
 }
@@ -423,7 +639,50 @@ fn package_file_path(root: &Path, relative_path: &str) -> Result<PathBuf, String
     if !is_strict_descendant(&path, root) {
         return Err("Skill package file path escapes the Skill directory".into());
     }
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|error| format!("Cannot access Skill package file: {error}"))?;
+    if !metadata.is_file() || is_file_link(&path, metadata.file_type().is_symlink()) {
+        return Err("Skill package file is not a regular file".into());
+    }
     Ok(path)
+}
+
+fn read_skill_package_file_inner(
+    state: &SqliteDbState,
+    id: &str,
+    relative_path: &str,
+) -> Result<String, String> {
+    let root = skill_package_root(state, id)?;
+    let path = package_file_path(&root, relative_path)?;
+    if !is_editable_text_file(&path) {
+        return Err("Skill package file is not an editable text file".into());
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+    if metadata.len() > MAX_SKILL_FILE_SIZE {
+        return Err("Skill package file is too large to edit".into());
+    }
+    std::fs::read_to_string(&path)
+        .map_err(|error| format!("Failed to read {}: {error}", path.display()))
+}
+
+fn write_skill_package_file_inner(
+    state: &SqliteDbState,
+    id: &str,
+    relative_path: &str,
+    content: String,
+) -> Result<Skill, String> {
+    if content.len() as u64 > MAX_SKILL_FILE_SIZE {
+        return Err("Skill package file is too large to write".into());
+    }
+    let root = skill_package_root(state, id)?;
+    let path = package_file_path(&root, relative_path)?;
+    if !is_editable_text_file(&path) {
+        return Err("Skill package file is not an editable text file".into());
+    }
+    std::fs::write(&path, content)
+        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
+    let skill = store::load_skill(state, id)?.ok_or_else(|| "Skill not found".to_string())?;
+    store::save_synced_skill(state, &skill)
 }
 
 fn is_editable_text_file(path: &Path) -> bool {
@@ -496,17 +755,7 @@ pub async fn read_skill_package_file(
     id: String,
     path: String,
 ) -> Result<String, String> {
-    let root = skill_package_root(&state, &id)?;
-    let path = package_file_path(&root, &path)?;
-    if !path.is_file() || !is_editable_text_file(&path) {
-        return Err("Skill package file is not an editable text file".into());
-    }
-    let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
-    if metadata.len() > 1_048_576 {
-        return Err("Skill package file is too large to edit".into());
-    }
-    std::fs::read_to_string(&path)
-        .map_err(|error| format!("Failed to read {}: {error}", path.display()))
+    read_skill_package_file_inner(&state, &id, &path)
 }
 
 #[tauri::command]
@@ -516,18 +765,7 @@ pub async fn write_skill_package_file(
     path: String,
     content: String,
 ) -> Result<Skill, String> {
-    if content.len() > 1_048_576 {
-        return Err("Skill package file is too large to write".into());
-    }
-    let root = skill_package_root(&state, &id)?;
-    let path = package_file_path(&root, &path)?;
-    if !path.is_file() || !is_editable_text_file(&path) {
-        return Err("Skill package file is not an editable text file".into());
-    }
-    std::fs::write(&path, content)
-        .map_err(|error| format!("Failed to write {}: {error}", path.display()))?;
-    let skill = store::load_skill(&state, &id)?.ok_or_else(|| "Skill not found".to_string())?;
-    store::save_synced_skill(&state, &skill)
+    write_skill_package_file_inner(&state, &id, &path, content)
 }
 
 #[tauri::command]
@@ -547,13 +785,30 @@ pub async fn update_skill(
 ) -> Result<Skill, String> {
     let existing = store::load_skill(&state, &id)?.ok_or_else(|| "Skill not found".to_string())?;
     let validation_payload = CreateSkillPayload {
-        name: payload.name.clone().unwrap_or(existing.name),
+        name: payload
+            .name
+            .clone()
+            .unwrap_or_else(|| existing.name.clone()),
         description: None,
-        source_type: Some(payload.source_type.clone().unwrap_or(existing.source_type)),
-        source_url: payload.source_url.clone().or(existing.source_url),
-        source_branch: payload.source_branch.clone().or(existing.source_branch),
-        central_path: payload.central_path.clone().or(Some(existing.central_path)),
-        target_path: payload.target_path.clone().or(Some(existing.target_path)),
+        source_type: Some(
+            payload
+                .source_type
+                .clone()
+                .unwrap_or_else(|| existing.source_type.clone()),
+        ),
+        source_url: payload.source_url.clone().or(existing.source_url.clone()),
+        source_branch: payload
+            .source_branch
+            .clone()
+            .or(existing.source_branch.clone()),
+        central_path: payload
+            .central_path
+            .clone()
+            .or(Some(existing.central_path.clone())),
+        target_path: payload
+            .target_path
+            .clone()
+            .or(Some(existing.target_path.clone())),
         tags: None,
         notes: None,
         source_root: None,
@@ -563,6 +818,7 @@ pub async fn update_skill(
         independent_copy: payload.independent_copy.or(Some(existing.independent_copy)),
     };
     validate_skill_payload(&state, &validation_payload)?;
+    validate_existing_git_checkout_update(&existing, &validation_payload)?;
     store::update_skill(&state, &id, payload)
 }
 
@@ -621,10 +877,22 @@ fn sync_skill_inner(
         );
     }
     if central_path.join(".git").exists() {
-        run_git(&["fetch", "origin", branch], Some(&central_path))?;
-        run_git(&["checkout", branch], Some(&central_path))?;
+        validate_checkout_remote(&central_path, source_url)?;
+        let dirty = run_git(&["status", "--porcelain"], Some(&central_path))?;
+        if !dirty.is_empty() {
+            return Err(
+                "Git Skill checkout has local changes; commit or discard them before synchronizing"
+                    .into(),
+            );
+        }
+        let remote_reference = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
         run_git(
-            &["pull", "--ff-only", "origin", branch],
+            &["fetch", "origin", remote_reference.as_str()],
+            Some(&central_path),
+        )?;
+        let remote_branch = format!("origin/{branch}");
+        run_git(
+            &["checkout", "-B", branch, remote_branch.as_str()],
             Some(&central_path),
         )?;
     } else {
@@ -654,6 +922,7 @@ fn sync_skill_inner(
         )?;
     }
 
+    validate_safe_skill_file(&central_path)?;
     if skill.target_path.trim().is_empty() {
         return Err("Target path is required".into());
     }
@@ -662,11 +931,26 @@ fn sync_skill_inner(
         &PathBuf::from(shellexpand(&skill.target_path)),
         &central_path,
     )?;
-    replace_managed_directory(&central_path, &target_path, allow_unmanaged_target)?;
     skill.central_path = central_path.to_string_lossy().to_string();
     skill.content_hash = Some(run_git(&["rev-parse", "HEAD"], Some(&central_path))?);
     skill.status = "ok".into();
-    store::save_synced_skill(state, &skill)
+    let activation = activate_managed_directory(
+        &central_path,
+        &target_path,
+        allow_unmanaged_target,
+    )?;
+    match store::save_synced_skill(state, &skill) {
+        Ok(saved) => {
+            activation.commit()?;
+            Ok(saved)
+        }
+        Err(error) => match activation.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!(
+                "{error}; additionally failed to restore the previous synchronized target: {rollback_error}"
+            )),
+        },
+    }
 }
 
 fn evaluate_skill_health(skill: &Skill) -> (String, Option<String>) {
@@ -674,8 +958,11 @@ fn evaluate_skill_health(skill: &Skill) -> (String, Option<String>) {
     if !central_path.is_dir() {
         return ("missing".into(), Some("Skill directory is missing".into()));
     }
-    if !central_path.join("SKILL.md").is_file() {
-        return ("missing".into(), Some("SKILL.md is missing".into()));
+    if let Err(error) = validate_safe_skill_file(&central_path) {
+        if !central_path.join("SKILL.md").exists() {
+            return ("missing".into(), Some("SKILL.md is missing".into()));
+        }
+        return ("error".into(), Some(error));
     }
     if skill.source_type != "git" {
         return ("ok".into(), None);
@@ -686,20 +973,44 @@ fn evaluate_skill_health(skill: &Skill) -> (String, Option<String>) {
             Some("Git Skill directory is not a Git checkout".into()),
         );
     }
+    let source_url = match skill.source_url.as_deref() {
+        Some(source_url) => source_url,
+        None => return ("error".into(), Some("Git source URL is missing".into())),
+    };
+    if let Err(error) = validate_checkout_remote(&central_path, source_url) {
+        return ("error".into(), Some(error));
+    }
     let current_revision = match run_git(&["rev-parse", "HEAD"], Some(&central_path)) {
         Ok(revision) => revision,
         Err(error) => return ("error".into(), Some(error)),
     };
-    if let Err(error) = check_git_remote(&central_path) {
-        return (
-            "error".into(),
-            Some(format!("Git remote check failed: {error}")),
-        );
+    match run_git(&["status", "--porcelain"], Some(&central_path)) {
+        Ok(status) if !status.is_empty() => {
+            return (
+                "stale".into(),
+                Some("Git working tree has local changes and needs synchronization".into()),
+            )
+        }
+        Ok(_) => {}
+        Err(error) => return ("error".into(), Some(error)),
     }
     if skill.content_hash.as_deref() != Some(current_revision.as_str()) {
         return (
             "stale".into(),
             Some("Git revision differs from the last synchronized revision".into()),
+        );
+    }
+    let branch = skill.source_branch.as_deref().unwrap_or("main");
+    let remote_revision = match check_git_remote_branch(&central_path, branch) {
+        Ok(revision) => revision,
+        Err(error) => return ("error".into(), Some(error)),
+    };
+    if remote_revision != current_revision {
+        return (
+            "stale".into(),
+            Some(format!(
+                "Git remote branch {branch} has advanced or diverged from the local checkout"
+            )),
         );
     }
     let target_path = PathBuf::from(shellexpand(&skill.target_path));
@@ -978,13 +1289,11 @@ fn parse_frontmatter_list(value: &str) -> Vec<String> {
     )
 }
 
-fn parse_skill_md(path: &Path) -> SkillFileMetadata {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return SkillFileMetadata::default();
-    };
+fn parse_skill_md(path: &Path) -> Result<SkillFileMetadata, String> {
+    let text = read_safe_skill_file(path)?;
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return SkillFileMetadata::default();
+        return Ok(SkillFileMetadata::default());
     }
 
     let mut metadata = SkillFileMetadata::default();
@@ -1029,7 +1338,7 @@ fn parse_skill_md(path: &Path) -> SkillFileMetadata {
         }
     }
     metadata.tags = clean_string_vec(metadata.tags);
-    metadata
+    Ok(metadata)
 }
 
 fn project_root_for_scanned_skill(scan_root: &Path, directory: &Path) -> Result<PathBuf, String> {
@@ -1182,10 +1491,28 @@ fn collect_skill_directories(
             if is_directory_link(&path, file_type.is_symlink()) {
                 continue;
             }
-            if path.join("SKILL.md").is_file() {
-                directories.push(path);
-            } else {
-                pending.push(path);
+            let skill_file = path.join("SKILL.md");
+            match std::fs::symlink_metadata(&skill_file) {
+                Ok(_) => match read_safe_skill_file(&skill_file) {
+                    Ok(_) => directories.push(path),
+                    Err(error) => {
+                        if warnings.len() < 100 {
+                            warnings.push(format!(
+                                "Ignored unsafe Skill at {}: {error}",
+                                path.display()
+                            ));
+                        }
+                    }
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => pending.push(path),
+                Err(error) => {
+                    if warnings.len() < 100 {
+                        warnings.push(format!(
+                            "Cannot inspect Skill file in {}: {error}",
+                            path.display()
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1353,6 +1680,35 @@ fn should_skip_scan_root_project_directory(name: &str) -> bool {
     name.starts_with('.') || should_skip_skill_scan_directory(name)
 }
 
+fn collect_project_directories_with_limit(
+    scan_root: &Path,
+    limit: usize,
+) -> Result<(Vec<PathBuf>, usize, bool), String> {
+    let mut projects = Vec::new();
+    let mut inspected = 0usize;
+    for entry in std::fs::read_dir(scan_root).map_err(|error| error.to_string())? {
+        if inspected >= limit {
+            return Ok((projects, inspected, true));
+        }
+        inspected += 1;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !file_type.is_dir()
+            || should_skip_scan_root_project_directory(&name)
+            || is_directory_link(&entry.path(), file_type.is_symlink())
+        {
+            continue;
+        }
+        projects.push(entry.path());
+    }
+    Ok((projects, inspected, false))
+}
+
 fn collect_scanned_skill_directories(
     scan_root: &Path,
     kind: SkillScanRootKind,
@@ -1379,37 +1735,34 @@ fn collect_scanned_skill_directories(
         return stop;
     }
 
-    let projects = match std::fs::read_dir(scan_root) {
-        Ok(entries) => entries,
-        Err(error) => {
-            if warnings.len() < 100 {
-                warnings.push(format!(
-                    "Cannot read scan root {}: {error}",
-                    scan_root.display()
-                ));
+    let remaining = MAX_SKILL_SCAN_DIRECTORIES.saturating_sub(visited.len());
+    let (projects, _, reached_project_limit) =
+        match collect_project_directories_with_limit(scan_root, remaining) {
+            Ok(projects) => projects,
+            Err(error) => {
+                if warnings.len() < 100 {
+                    warnings.push(format!(
+                        "Cannot read scan root {}: {error}",
+                        scan_root.display()
+                    ));
+                }
+                return SkillTraversalStop::Complete;
             }
-            return SkillTraversalStop::Complete;
+        };
+    if reached_project_limit {
+        if warnings.len() < 100 {
+            warnings.push(format!(
+                "Stopped after enumerating {MAX_SKILL_SCAN_DIRECTORIES} first-level projects; narrow the scan roots"
+            ));
         }
-    };
-    for entry in projects.flatten() {
+        return SkillTraversalStop::DirectoryLimit;
+    }
+    for project_root in projects {
         if cancelled() {
             return SkillTraversalStop::Cancelled;
         }
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if should_skip_scan_root_project_directory(&name) {
-            continue;
-        }
-        let project_root = entry.path();
-        if is_directory_link(&project_root, file_type.is_symlink()) {
-            continue;
-        }
-        if project_root.join("SKILL.md").is_file() && warnings.len() < 100 {
+        if std::fs::symlink_metadata(project_root.join("SKILL.md")).is_ok() && warnings.len() < 100
+        {
             warnings.push(format!(
                 "Ignored root-level SKILL.md in project {}; package directories must be below the project root",
                 project_root.display()
@@ -1492,6 +1845,13 @@ pub struct SkillPathInspection {
 }
 
 fn inspect_skill_path_inner(path: &Path) -> Result<SkillPathInspection, String> {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("SKILL.md"))
+    {
+        read_safe_skill_file(path)?;
+    }
     let path = resolve_existing_ancestors(path)
         .map_err(|error| format!("Cannot access Skill path {}: {error}", path.display()))?;
     let directory = if path.is_dir() {
@@ -1510,14 +1870,7 @@ fn inspect_skill_path_inner(path: &Path) -> Result<SkillPathInspection, String> 
     };
 
     let skill_file = directory.join("SKILL.md");
-    if !skill_file.is_file() {
-        return Err(format!(
-            "No SKILL.md file found in Skill directory: {}",
-            directory.display()
-        ));
-    }
-
-    let metadata = parse_skill_md(&skill_file);
+    let metadata = parse_skill_md(&skill_file)?;
     let name = metadata.name.unwrap_or_else(|| {
         directory
             .file_name()
@@ -1664,7 +2017,18 @@ fn build_skill_scan_inventory_from_roots(
         if !seen_paths.insert(path_key(&dir)) {
             continue;
         }
-        let metadata = parse_skill_md(&dir.join("SKILL.md"));
+        let metadata = match parse_skill_md(&dir.join("SKILL.md")) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if warnings.len() < 100 {
+                    warnings.push(format!(
+                        "Ignored unsafe Skill at {}: {error}",
+                        dir.display()
+                    ));
+                }
+                continue;
+            }
+        };
         let skill_name = dir
             .file_name()
             .and_then(|name| name.to_str())
@@ -1706,6 +2070,43 @@ fn build_skill_scan_inventory_from_roots(
         });
     }
 
+    let mut candidates_by_name = HashMap::<String, Vec<usize>>::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        candidates_by_name
+            .entry(candidate.name.trim().to_lowercase())
+            .or_default()
+            .push(index);
+    }
+    for indexes in candidates_by_name.values() {
+        let managed = indexes
+            .iter()
+            .copied()
+            .find(|index| candidates[*index].status == "managed");
+        let existing_same_name = existing.iter().find(|skill| {
+            skill
+                .name
+                .trim()
+                .eq_ignore_ascii_case(candidates[indexes[0]].name.trim())
+        });
+        let conflict_path = managed
+            .map(|index| candidates[index].absolute_path.clone())
+            .or_else(|| existing_same_name.map(|skill| skill.central_path.clone()))
+            .or_else(|| (indexes.len() > 1).then(|| candidates[indexes[0]].absolute_path.clone()));
+        let Some(conflict_path) = conflict_path else {
+            continue;
+        };
+        for index in indexes {
+            if Some(*index) == managed {
+                continue;
+            }
+            let candidate = &mut candidates[*index];
+            candidate.status = "name_conflict".into();
+            candidate.message = Some(format!(
+                "A different Skill with the same name is managed or selected at {conflict_path}; adopt this path as an independent copy"
+            ));
+        }
+    }
+
     candidates.sort_by(|left, right| {
         left.name
             .to_lowercase()
@@ -1731,6 +2132,7 @@ fn group_scanned_skills_by_project(
     candidates: &[SkillScanCandidate],
 ) -> Vec<SkillScanProject> {
     let mut projects = HashMap::<String, SkillScanProject>::new();
+    let mut remaining_project_entries = MAX_SKILL_SCAN_DIRECTORIES;
 
     for root in roots {
         let project_paths = match root.kind {
@@ -1742,22 +2144,21 @@ fn group_scanned_skills_by_project(
                     Err(_) => Vec::new(),
                 }
             }
-            SkillScanRootKind::ProjectCollection => std::fs::read_dir(&root.path)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|entry| {
-                    let file_type = entry.file_type().ok()?;
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !file_type.is_dir()
-                        || should_skip_scan_root_project_directory(&name)
-                        || is_directory_link(&entry.path(), file_type.is_symlink())
-                    {
-                        return None;
-                    }
-                    resolve_existing_ancestors(&entry.path()).ok()
-                })
-                .collect(),
+            SkillScanRootKind::ProjectCollection => {
+                collect_project_directories_with_limit(&root.path, remaining_project_entries)
+                    .map(|(paths, inspected, reached_limit)| {
+                        remaining_project_entries =
+                            remaining_project_entries.saturating_sub(inspected);
+                        if reached_limit {
+                            remaining_project_entries = 0;
+                        }
+                        paths
+                            .into_iter()
+                            .filter_map(|path| resolve_existing_ancestors(&path).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
         };
 
         for project_path in project_paths {
@@ -2210,8 +2611,18 @@ fn adopt_scanned_skills_inner(
     state: &SqliteDbState,
     paths: Vec<String>,
     scope: SkillScanScope,
-    _independent_paths: Vec<String>,
+    independent_paths: Vec<String>,
 ) -> Result<Vec<Skill>, String> {
+    if paths.len() > MAX_SKILL_ADOPTION_PATHS {
+        return Err(format!(
+            "Cannot adopt more than {MAX_SKILL_ADOPTION_PATHS} Skill paths at once"
+        ));
+    }
+    if independent_paths.len() > MAX_SKILL_ADOPTION_PATHS {
+        return Err(format!(
+            "Cannot mark more than {MAX_SKILL_ADOPTION_PATHS} independent Skill paths at once"
+        ));
+    }
     let existing = store::load_skill_list(state)?;
     let scan_roots = skill_scan_roots_with_kind(state, skill_scan_roots(state, &scope)?)
         .into_iter()
@@ -2223,20 +2634,44 @@ fn adopt_scanned_skills_inner(
         .collect::<Vec<_>>();
     let mut seen = HashSet::new();
     let mut directories = Vec::new();
+    let mut selected_paths = HashSet::new();
     for path in paths {
         let directory = std::fs::canonicalize(PathBuf::from(&path))
             .map_err(|error| format!("Cannot access scanned Skill {path}: {error}"))?;
-        if !directory.is_dir() || !directory.join("SKILL.md").is_file() {
+        if !directory.is_dir() || validate_safe_skill_file(&directory).is_err() {
             return Err(format!(
-                "Scanned Skill is no longer a valid Skill directory: {}",
-                directory.display()
+                "Scanned Skill is no longer a safe Skill directory: {}",
+                directory.display(),
             ));
         }
         let _scan_root = scan_root_for_scanned_skill(&scan_roots, &directory)?;
-        if seen.insert(path_key(&directory)) {
+        let key = path_key(&directory);
+        selected_paths.insert(key.clone());
+        if seen.insert(key) {
             directories.push(directory);
         }
     }
+    let independent_paths = independent_paths
+        .into_iter()
+        .map(|path| {
+            let directory = std::fs::canonicalize(&path)
+                .map_err(|error| format!("Cannot access independent Skill {path}: {error}"))?;
+            validate_safe_skill_file(&directory).map_err(|error| {
+                format!(
+                    "Independent Skill is not a safe Skill directory {}: {error}",
+                    directory.display()
+                )
+            })?;
+            let key = path_key(&directory);
+            if !selected_paths.contains(&key) {
+                return Err(format!(
+                    "Independent Skill was not selected for adoption: {}",
+                    directory.display()
+                ));
+            }
+            Ok(key)
+        })
+        .collect::<Result<HashSet<_>, String>>()?;
     let scan = build_skill_scan_inventory_from_roots(
         existing.clone(),
         scan_roots,
@@ -2273,7 +2708,17 @@ fn adopt_scanned_skills_inner(
             continue;
         }
 
-        if candidate.status != "new" {
+        let independent_copy =
+            independent_paths.contains(&path_key(Path::new(&candidate.absolute_path)));
+        if candidate.status == "name_conflict" && !independent_copy {
+            return Err(candidate.message.unwrap_or_else(|| {
+                format!(
+                    "Skill {} conflicts by name and must be adopted as an independent copy",
+                    candidate.name
+                )
+            }));
+        }
+        if candidate.status != "new" && candidate.status != "name_conflict" {
             continue;
         }
         payloads.push(CreateSkillPayload {
@@ -2290,7 +2735,7 @@ fn adopt_scanned_skills_inner(
             source_relative_path: Some(candidate.source_relative_path),
             source_health: Some("ok".into()),
             last_scanned_at: Some(chrono::Utc::now().to_rfc3339()),
-            independent_copy: Some(false),
+            independent_copy: Some(independent_copy),
         });
     }
 
@@ -2319,14 +2764,17 @@ fn adopt_scanned_skills_inner(
 mod tests {
     use super::{
         adopt_scanned_skills_inner, build_skill_scan_inventory_from_parts,
-        build_skill_scan_inventory_from_roots, collect_scanned_skill_directories,
-        collect_skill_directories, collect_skill_package_entries, evaluate_skill_health,
-        evaluate_skill_health_update, git_central_path, import_skill_payloads_transactional,
-        inspect_skill_path_inner, is_editable_text_file, is_strict_descendant, package_file_path,
-        path_key, replace_managed_directory, run_git, should_skip_skill_scan_directory,
-        skill_scan_roots, strip_windows_verbatim_prefix, sync_skill_inner, validate_git_source,
-        validate_skill_display_name, validate_skill_payload, validate_sync_target, Skill,
-        SkillScanRoot, SkillScanRootKind, SkillScanScope, MANAGED_TARGET_MARKER,
+        build_skill_scan_inventory_from_roots, collect_project_directories_with_limit,
+        collect_scanned_skill_directories, collect_skill_directories,
+        collect_skill_package_entries, evaluate_skill_health, evaluate_skill_health_update,
+        git_central_path, import_skill_payloads_transactional, inspect_skill_path_inner,
+        is_editable_text_file, is_strict_descendant, package_file_path, parse_skill_md, path_key,
+        read_skill_package_file_inner, replace_managed_directory, run_git,
+        should_skip_skill_scan_directory, skill_scan_roots, strip_windows_verbatim_prefix,
+        sync_skill_inner, validate_existing_git_checkout_update, validate_git_source,
+        validate_skill_display_name, validate_skill_payload, validate_sync_target,
+        write_skill_package_file_inner, Skill, SkillScanRoot, SkillScanRootKind, SkillScanScope,
+        MANAGED_TARGET_MARKER, MAX_SKILL_ADOPTION_PATHS, MAX_SKILL_FILE_SIZE,
         MAX_SKILL_SCAN_CANDIDATES,
     };
     use crate::db::SqliteDbState;
@@ -2406,6 +2854,22 @@ mod tests {
     }
 
     #[test]
+    fn git_remote_urls_normalize_transport_spelling_and_suffixes() {
+        assert_eq!(
+            super::normalize_git_remote_url("git@github.com:Example/skill.git").unwrap(),
+            super::normalize_git_remote_url("ssh://git@github.com/Example/skill/").unwrap()
+        );
+        assert_eq!(
+            super::normalize_git_remote_url("https://github.com/Example/skill.git/").unwrap(),
+            super::normalize_git_remote_url("https://github.com:443/Example/skill").unwrap()
+        );
+        assert_ne!(
+            super::normalize_git_remote_url("https://github.com/Example/skill").unwrap(),
+            super::normalize_git_remote_url("https://github.com/Other/skill").unwrap()
+        );
+    }
+
+    #[test]
     fn path_boundary_requires_a_strict_descendant() {
         let root = std::env::temp_dir().join("agent-toolbox-skill-root");
         assert!(is_strict_descendant(&root.join("example"), &root));
@@ -2444,6 +2908,27 @@ mod tests {
         assert!(target.join("SKILL.md").is_file());
         assert!(target.join(MANAGED_TARGET_MARKER).is_file());
         assert!(!target.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synchronization_refuses_to_copy_symbolic_links() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-copy-link-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let source = root.join("source");
+        let target = root.join("target");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "safe").unwrap();
+        symlink(source.join("SKILL.md"), source.join("linked.md")).unwrap();
+
+        assert!(replace_managed_directory(&source, &target, true)
+            .unwrap_err()
+            .contains("linked or reparse-point"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2626,7 +3111,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_project_scan_adopts_same_named_skill_at_a_distinct_path() {
+    fn selected_project_scan_adopts_explicit_independent_same_named_skill() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-selected-project-adopt-{}",
             uuid::Uuid::new_v4()
@@ -2663,10 +3148,22 @@ mod tests {
         };
         let selected_path = scanned_path.to_string_lossy().to_string();
 
-        let adopted =
-            adopt_scanned_skills_inner(&state, vec![selected_path], scope, Vec::new()).unwrap();
+        assert!(adopt_scanned_skills_inner(
+            &state,
+            vec![selected_path.clone()],
+            scope.clone(),
+            Vec::new()
+        )
+        .is_err());
+        let adopted = adopt_scanned_skills_inner(
+            &state,
+            vec![selected_path.clone()],
+            scope,
+            vec![selected_path],
+        )
+        .unwrap();
         assert_eq!(adopted.len(), 1);
-        assert!(!adopted[0].independent_copy);
+        assert!(adopted[0].independent_copy);
         assert_eq!(
             path_key(Path::new(&adopted[0].central_path)),
             path_key(&scanned_path)
@@ -3161,6 +3658,72 @@ mod tests {
     }
 
     #[test]
+    fn legacy_skill_file_api_uses_package_identity_utf8_and_size_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-skill-file-api-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = root.join("app");
+        let source_root = root.join("source");
+        let package = source_root.join("review");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("SKILL.md"),
+            vec![b'a'; MAX_SKILL_FILE_SIZE as usize],
+        )
+        .unwrap();
+        let state = SqliteDbState::new(&app_dir).unwrap();
+        let skill = store::create_skill(
+            &state,
+            CreateSkillPayload {
+                name: "review".into(),
+                source_type: Some("central".into()),
+                central_path: Some(package.to_string_lossy().to_string()),
+                source_root: Some(source_root.to_string_lossy().to_string()),
+                source_relative_path: Some("review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_skill_package_file_inner(&state, &skill.id, "SKILL.md")
+                .unwrap()
+                .len(),
+            MAX_SKILL_FILE_SIZE as usize
+        );
+        assert!(write_skill_package_file_inner(
+            &state,
+            &skill.id,
+            "SKILL.md",
+            "x".repeat(MAX_SKILL_FILE_SIZE as usize + 1)
+        )
+        .is_err());
+        std::fs::write(package.join("SKILL.md"), [0xff, 0xfe]).unwrap();
+        assert!(read_skill_package_file_inner(&state, &skill.id, "SKILL.md").is_err());
+
+        let arbitrary = root.join("arbitrary");
+        std::fs::create_dir_all(&arbitrary).unwrap();
+        std::fs::write(arbitrary.join("SKILL.md"), "outside").unwrap();
+        {
+            let conn = state.conn.lock().unwrap();
+            let mut changed = skill.clone();
+            changed.central_path = arbitrary.to_string_lossy().to_string();
+            crate::db::helpers::db_put(
+                &conn,
+                crate::db::schema::DbTable::Skill,
+                &changed.id,
+                &crate::skills::adapter::to_db_value(&changed),
+            )
+            .unwrap();
+        }
+        assert!(read_skill_package_file_inner(&state, &skill.id, "SKILL.md").is_err());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn project_scan_discovers_skills_in_supported_hidden_directories() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-project-skill-scan-{}",
@@ -3498,10 +4061,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(scan.candidates.len(), 2);
-        assert!(scan
-            .candidates
-            .iter()
-            .all(|candidate| candidate.status == "new"));
+        assert!(scan.candidates.iter().all(|candidate| {
+            candidate.status == "name_conflict"
+                && candidate
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("independent copy"))
+        }));
         assert!(scan.candidates.iter().any(|candidate| {
             path_key(Path::new(&candidate.source_root))
                 == path_key(&first_collection.join("my-project"))
@@ -3856,5 +4422,313 @@ mod tests {
         assert!(visited.is_empty());
         assert!(directories.is_empty());
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn safe_skill_files_reject_oversized_and_non_utf8_content() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-safe-skill-file-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let skill = root.join("review");
+        std::fs::create_dir_all(&skill).unwrap();
+        let skill_file = skill.join("SKILL.md");
+
+        std::fs::write(&skill_file, [0xff, 0xfe]).unwrap();
+        assert!(parse_skill_md(&skill_file)
+            .unwrap_err()
+            .contains("valid UTF-8"));
+        assert!(inspect_skill_path_inner(&skill).is_err());
+
+        std::fs::write(&skill_file, vec![b'a'; MAX_SKILL_FILE_SIZE as usize + 1]).unwrap();
+        assert!(parse_skill_md(&skill_file)
+            .unwrap_err()
+            .contains("exceeds 1 MiB"));
+        let health = evaluate_skill_health(&Skill {
+            central_path: skill.to_string_lossy().to_string(),
+            ..Default::default()
+        });
+        assert_eq!(health.0, "error");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_inspection_adoption_and_health_reject_linked_skill_files() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-linked-skill-file-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let collection = root.join("collection");
+        let project = collection.join("project");
+        let skill = project.join(".agents").join("skills").join("review");
+        let source = root.join("source.md");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(&source, "---\nname: review\n---").unwrap();
+        symlink(&source, skill.join("SKILL.md")).unwrap();
+
+        let mut visited = HashSet::new();
+        let mut directories = Vec::new();
+        let mut warnings = Vec::new();
+        collect_scanned_skill_directories(
+            &collection,
+            SkillScanRootKind::ProjectCollection,
+            &mut visited,
+            &mut directories,
+            &mut warnings,
+            &|| false,
+            &mut |_| {},
+        );
+        assert!(directories.is_empty());
+        assert!(warnings.iter().any(|warning| warning.contains("link")));
+        assert!(inspect_skill_path_inner(&skill).is_err());
+        assert_eq!(
+            evaluate_skill_health(&Skill {
+                central_path: skill.to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .0,
+            "error"
+        );
+
+        let state = SqliteDbState::new(&root.join("app")).unwrap();
+        assert!(adopt_scanned_skills_inner(
+            &state,
+            vec![skill.to_string_lossy().to_string()],
+            SkillScanScope {
+                mode: "selectedRoots".into(),
+                roots: vec![collection.to_string_lossy().to_string()],
+            },
+            Vec::new(),
+        )
+        .is_err());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn real_scan_preview_then_adoption_uses_the_same_safe_inventory_path() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-real-scan-adopt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let collection = root.join("collection");
+        let skill = collection
+            .join("project")
+            .join(".agents")
+            .join("skills")
+            .join("review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\ndescription: Review changes\ntags: [review]\n---",
+        )
+        .unwrap();
+        let state = SqliteDbState::new(&root.join("app")).unwrap();
+        let scope = SkillScanScope {
+            mode: "selectedRoots".into(),
+            roots: vec![collection.to_string_lossy().to_string()],
+        };
+        let scan_roots =
+            super::skill_scan_roots_with_kind(&state, skill_scan_roots(&state, &scope).unwrap());
+        let mut visited = HashSet::new();
+        let mut directories = Vec::new();
+        let mut warnings = Vec::new();
+        let stop = collect_scanned_skill_directories(
+            &scan_roots[0].path,
+            scan_roots[0].kind,
+            &mut visited,
+            &mut directories,
+            &mut warnings,
+            &|| false,
+            &mut |_| {},
+        );
+        let preview = build_skill_scan_inventory_from_roots(
+            Vec::new(),
+            scan_roots,
+            directories,
+            warnings,
+            visited.len(),
+            stop == super::SkillTraversalStop::Complete,
+        )
+        .unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        assert_eq!(preview.candidates[0].status, "new");
+
+        let adopted = adopt_scanned_skills_inner(
+            &state,
+            vec![preview.candidates[0].absolute_path.clone()],
+            scope,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].name, "review");
+        assert_eq!(adopted[0].description.as_deref(), Some("Review changes"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn adoption_and_first_level_project_enumeration_apply_hard_limits() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-project-enumeration-limit-{}",
+            uuid::Uuid::new_v4()
+        ));
+        for name in ["one", "two", "three"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let (projects, inspected, reached_limit) =
+            collect_project_directories_with_limit(&root, 2).unwrap();
+        assert_eq!(projects.len(), 2);
+        assert_eq!(inspected, 2);
+        assert!(reached_limit);
+
+        let state = SqliteDbState::new(&root.join("app")).unwrap();
+        let too_many = vec![String::new(); MAX_SKILL_ADOPTION_PATHS + 1];
+        assert!(adopt_scanned_skills_inner(
+            &state,
+            too_many.clone(),
+            SkillScanScope::default(),
+            Vec::new(),
+        )
+        .unwrap_err()
+        .contains("more than 5000"));
+        assert!(adopt_scanned_skills_inner(
+            &state,
+            Vec::new(),
+            SkillScanScope::default(),
+            too_many,
+        )
+        .unwrap_err()
+        .contains("more than 5000"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_health_marks_dirty_worktrees_stale_and_source_updates_require_matching_origin() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-git-health-dirty-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let checkout = root.join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(checkout.join("SKILL.md"), "---\nname: review\n---").unwrap();
+        run_git(&["init"], Some(&checkout)).unwrap();
+        run_git(
+            &["config", "user.name", "Agent Toolbox Test"],
+            Some(&checkout),
+        )
+        .unwrap();
+        run_git(
+            &["config", "user.email", "agent-toolbox@example.invalid"],
+            Some(&checkout),
+        )
+        .unwrap();
+        run_git(
+            &["remote", "add", "origin", "https://example.com/old.git"],
+            Some(&checkout),
+        )
+        .unwrap();
+        run_git(&["add", "SKILL.md"], Some(&checkout)).unwrap();
+        run_git(&["commit", "-m", "fixture"], Some(&checkout)).unwrap();
+        let revision = run_git(&["rev-parse", "HEAD"], Some(&checkout)).unwrap();
+        std::fs::write(checkout.join("SKILL.md"), "dirty").unwrap();
+
+        let skill = Skill {
+            source_type: "git".into(),
+            source_url: Some("https://example.com/old.git".into()),
+            central_path: checkout.to_string_lossy().to_string(),
+            content_hash: Some(revision),
+            ..Default::default()
+        };
+        let health = evaluate_skill_health(&skill);
+        assert_eq!(health.0, "stale");
+        assert!(health
+            .1
+            .as_deref()
+            .is_some_and(|message| message.contains("local changes")));
+
+        let update = CreateSkillPayload {
+            name: "review".into(),
+            source_type: Some("git".into()),
+            source_url: Some("https://example.com/new.git".into()),
+            central_path: Some(checkout.to_string_lossy().to_string()),
+            ..Default::default()
+        };
+        assert!(validate_existing_git_checkout_update(&skill, &update)
+            .unwrap_err()
+            .contains("Cannot change Git source URL"));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_remote_branch_check_detects_advancement_and_missing_branches() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-toolbox-git-remote-branch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let remote = root.join("remote.git");
+        let seed = root.join("seed");
+        let checkout = root.join("checkout");
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&["init", "--bare", remote.to_string_lossy().as_ref()], None).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        run_git(&["init"], Some(&seed)).unwrap();
+        run_git(&["config", "user.name", "Agent Toolbox Test"], Some(&seed)).unwrap();
+        run_git(
+            &["config", "user.email", "agent-toolbox@example.invalid"],
+            Some(&seed),
+        )
+        .unwrap();
+        std::fs::write(seed.join("SKILL.md"), "first").unwrap();
+        run_git(&["add", "SKILL.md"], Some(&seed)).unwrap();
+        run_git(&["commit", "-m", "first"], Some(&seed)).unwrap();
+        run_git(&["branch", "-M", "main"], Some(&seed)).unwrap();
+        run_git(
+            &["remote", "add", "origin", remote.to_string_lossy().as_ref()],
+            Some(&seed),
+        )
+        .unwrap();
+        run_git(&["push", "-u", "origin", "main"], Some(&seed)).unwrap();
+        run_git(
+            &[
+                "clone",
+                "--branch",
+                "main",
+                remote.to_string_lossy().as_ref(),
+                checkout.to_string_lossy().as_ref(),
+            ],
+            None,
+        )
+        .unwrap();
+
+        let local_revision = run_git(&["rev-parse", "HEAD"], Some(&checkout)).unwrap();
+        assert_eq!(
+            super::check_git_remote_branch(&checkout, "main").unwrap(),
+            local_revision
+        );
+
+        std::fs::write(seed.join("SKILL.md"), "second").unwrap();
+        run_git(&["add", "SKILL.md"], Some(&seed)).unwrap();
+        run_git(&["commit", "-m", "second"], Some(&seed)).unwrap();
+        run_git(&["push", "origin", "main"], Some(&seed)).unwrap();
+        assert_ne!(
+            super::check_git_remote_branch(&checkout, "main").unwrap(),
+            local_revision
+        );
+        assert!(super::check_git_remote_branch(&checkout, "deleted")
+            .unwrap_err()
+            .contains("unavailable or was deleted"));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

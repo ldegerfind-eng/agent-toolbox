@@ -20,12 +20,14 @@ export function SkillWorkspaceSettingsDialog({ open, preferences, busy, onOpenCh
   const [sources, setSources] = useState<WorkspaceSource[]>([])
   const [adapters, setAdapters] = useState<AiToolAdapter[]>([])
   const [sourceError, setSourceError] = useState<string>()
+  const [adapterError, setAdapterError] = useState<string>()
 
   useEffect(() => {
     if (!open) return
     setSources(preferences?.sources ?? [])
     setAdapters(preferences?.adapters ?? [])
     setSourceError(undefined)
+    setAdapterError(undefined)
   }, [open, preferences])
 
   const updateSource = (id: string, patch: Partial<WorkspaceSource>) => {
@@ -47,8 +49,9 @@ export function SkillWorkspaceSettingsDialog({ open, preferences, busy, onOpenCh
     if (path) updateSource(id, { path })
   }
 
-  const updateAdapter = (key: string, patch: Partial<AiToolAdapter>) => {
-    setAdapters((current) => current.map((adapter) => adapter.key === key ? { ...adapter, ...patch } : adapter))
+  const updateAdapter = (index: number, patch: Partial<AiToolAdapter>) => {
+    setAdapterError(undefined)
+    setAdapters((current) => current.map((adapter, adapterIndex) => adapterIndex === index ? { ...adapter, ...patch } : adapter))
   }
 
   const addCustomAdapter = () => {
@@ -71,6 +74,29 @@ export function SkillWorkspaceSettingsDialog({ open, preferences, busy, onOpenCh
     if (sources.some((source) => !source.path.trim())) {
       setSourceError('请先为每个项目来源选择或填写目录，再保存设置。')
       return
+    }
+    const keys = new Set<string>()
+    for (const adapter of adapters) {
+      const key = adapter.key.trim().toLowerCase()
+      if (!key) {
+        setAdapterError('每个 AI 工具都必须填写非空 key。')
+        return
+      }
+      if (keys.has(key)) {
+        setAdapterError(`AI 工具 key 不能重复：${key}`)
+        return
+      }
+      keys.add(key)
+      const invalidPattern = adapter.projectSkillPatterns.find((pattern) => !isValidProjectPattern(pattern))
+      if (invalidPattern) {
+        setAdapterError(`项目级 Skill 路径必须是安全的相对路径：${invalidPattern}`)
+        return
+      }
+      const invalidGlobalPath = adapter.globalSkillPaths.find((path) => !isAbsoluteOrHomePath(path))
+      if (invalidGlobalPath) {
+        setAdapterError(`全局 Skill 路径必须是绝对路径或以 ~ 开头：${invalidGlobalPath}`)
+        return
+      }
     }
     await onSave(sources, adapters)
   }
@@ -99,8 +125,9 @@ export function SkillWorkspaceSettingsDialog({ open, preferences, busy, onOpenCh
           <section className="space-y-3 border-t border-border pt-6">
             <div className="flex items-center justify-between gap-3"><div><h3 className="font-semibold text-text-primary">AI 工具适配器</h3><p className="text-sm text-text-muted">路径按完整目录片段匹配；未证实的工具作为禁用模板，需要用户填写路径后才会扫描。</p></div><Button size="sm" variant="outline" onClick={addCustomAdapter}><Plus className="mr-1 h-4 w-4" />自定义工具</Button></div>
             <div className="space-y-3">
-              {adapters.map((adapter) => <AdapterEditor key={adapter.key} adapter={adapter} onChange={(patch) => updateAdapter(adapter.key, patch)} onRemove={adapter.custom ? () => setAdapters((current) => current.filter((item) => item.key !== adapter.key)) : undefined} />)}
+              {adapters.map((adapter, index) => <AdapterEditor key={adapter.custom ? `custom-${index}` : adapter.key} adapter={adapter} onChange={(patch) => updateAdapter(index, patch)} onRemove={adapter.custom ? () => setAdapters((current) => current.filter((_, adapterIndex) => adapterIndex !== index)) : undefined} />)}
             </div>
+            {adapterError && <p role="alert" className="text-sm text-status-error">{adapterError}</p>}
           </section>
         </div>
         <DialogFooter className="border-t border-border px-6 py-4"><Button variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>取消</Button><Button disabled={busy} onClick={() => void save()}><Save className="mr-1 h-4 w-4" />{busy ? '正在保存…' : '保存设置'}</Button></DialogFooter>
@@ -134,6 +161,19 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 
 function splitLines(value: string) {
   return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)
+}
+
+function isValidProjectPattern(value: string) {
+  const normalized = value.trim().replaceAll('\\', '/')
+  return Boolean(normalized)
+    && !normalized.startsWith('/')
+    && !/^[a-zA-Z]:/.test(normalized)
+    && normalized.split('/').every((part) => Boolean(part) && part !== '.' && part !== '..')
+}
+
+function isAbsoluteOrHomePath(value: string) {
+  const path = value.trim()
+  return /^(?:[a-zA-Z]:[\\/]|\\\\|~(?:[\\/]|$))/.test(path)
 }
 
 function createDraftId(prefix: string) {

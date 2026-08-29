@@ -77,6 +77,17 @@ export interface ProjectSkill {
   parseError?: string
 }
 
+export interface WorkspaceSkillPackageEntry {
+  path: string
+  isDir: boolean
+  previewable: boolean
+}
+
+export interface WorkspaceSkillPackageListing {
+  entries: WorkspaceSkillPackageEntry[]
+  complete: boolean
+}
+
 export interface ProjectToolGroup {
   groupId: string
   projectId: string

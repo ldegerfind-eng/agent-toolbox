@@ -65,8 +65,11 @@ export default function SkillPackageDialog({ skill, onClose, onSkillUpdated }: P
     if (!skill || !selectedPath) return
     setSaving(true)
     try {
-      onSkillUpdated(await api.writeSkillPackageFile(skill.id, selectedPath, content))
-      toast.success(`已保存 ${selectedPath}`)
+      const updatedSkill = await api.writeSkillPackageFile(skill.id, selectedPath, content)
+      onSkillUpdated(updatedSkill)
+      toast.success(skill.source_type === 'git'
+        ? `已保存 ${selectedPath}。中央检出已保存，需要同步到目标`
+        : `已保存 ${selectedPath}`)
     } catch (error) {
       toast.error(String(error))
     } finally {

@@ -55,4 +55,82 @@ describe('SkillWorkspaceSettingsDialog', () => {
       else Reflect.deleteProperty(globalThis, 'crypto')
     }
   })
+
+  it('keeps a custom key input focused while typing and validates adapter keys and paths', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn()
+    render(
+      <SkillWorkspaceSettingsDialog
+        open
+        preferences={{
+          version: 4,
+          sources: [],
+          adapters: [],
+          uiState: { projectOrder: [], expandedProjectIds: [], expandedToolGroupIds: [], expandedRootIds: [], groupSkillsByRoot: false },
+        }}
+        busy={false}
+        onOpenChange={vi.fn()}
+        onBrowseDirectory={vi.fn()}
+        onSave={onSave}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: '自定义工具' }))
+    const keyInput = screen.getByLabelText('工具 key')
+    await user.clear(keyInput)
+    await user.type(keyInput, 'my-tool')
+    expect(keyInput).toHaveFocus()
+    expect(keyInput).toHaveValue('my-tool')
+
+    await user.clear(keyInput)
+    await user.click(screen.getByRole('button', { name: '保存设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('非空 key')
+
+    await user.type(keyInput, 'valid-tool')
+    const patternInput = screen.getByLabelText('项目级 Skill 相对路径')
+    await user.clear(patternInput)
+    await user.type(patternInput, '../skills')
+    await user.click(screen.getByRole('button', { name: '保存设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('安全的相对路径')
+
+    await user.clear(patternInput)
+    await user.type(patternInput, '.valid/skills')
+    const globalPathInput = screen.getByLabelText('全局 Skill 路径')
+    await user.type(globalPathInput, 'relative/skills')
+    await user.click(screen.getByRole('button', { name: '保存设置' }))
+    expect(screen.getByRole('alert')).toHaveTextContent('绝对路径或以 ~ 开头')
+    expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('rejects duplicate custom adapter keys before saving', async () => {
+    const user = userEvent.setup()
+    const onSave = vi.fn()
+    render(
+      <SkillWorkspaceSettingsDialog
+        open
+        preferences={{
+          version: 4,
+          sources: [],
+          adapters: [],
+          uiState: { projectOrder: [], expandedProjectIds: [], expandedToolGroupIds: [], expandedRootIds: [], groupSkillsByRoot: false },
+        }}
+        busy={false}
+        onOpenChange={vi.fn()}
+        onBrowseDirectory={vi.fn()}
+        onSave={onSave}
+      />,
+    )
+
+    await user.click(screen.getByRole('button', { name: '自定义工具' }))
+    await user.click(screen.getByRole('button', { name: '自定义工具' }))
+    const keyInputs = screen.getAllByLabelText('工具 key')
+    await user.clear(keyInputs[0])
+    await user.type(keyInputs[0], 'same')
+    await user.clear(keyInputs[1])
+    await user.type(keyInputs[1], 'SAME')
+    await user.click(screen.getByRole('button', { name: '保存设置' }))
+
+    expect(screen.getByRole('alert')).toHaveTextContent('key 不能重复')
+    expect(onSave).not.toHaveBeenCalled()
+  })
 })

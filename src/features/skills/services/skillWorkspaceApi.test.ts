@@ -6,8 +6,10 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }))
 
 import {
   collectWorkspaceSkills,
+  listScannedSkillPackageFiles,
   openScannedToolRoot,
   readScannedSkillContent,
+  readScannedSkillPackageFile,
   revealScannedSkill,
   scanSkillWorkspaces,
 } from './skillWorkspaceApi'
@@ -18,13 +20,17 @@ describe('skillWorkspaceApi', () => {
     invokeMock.mockResolvedValue(undefined)
     await scanSkillWorkspaces('scan-1')
     await readScannedSkillContent('snapshot-1', 'skill-a')
+    await listScannedSkillPackageFiles('snapshot-1', 'skill-a')
+    await readScannedSkillPackageFile('snapshot-1', 'skill-a', 'references/guide.md')
     await revealScannedSkill('snapshot-1', 'skill-a')
     await openScannedToolRoot('snapshot-1', 'root-a')
 
     expect(invokeMock).toHaveBeenNthCalledWith(1, 'scan_skill_workspaces', { scanId: 'scan-1' })
     expect(invokeMock).toHaveBeenNthCalledWith(2, 'read_scanned_skill_content', { snapshotId: 'snapshot-1', skillId: 'skill-a' })
-    expect(invokeMock).toHaveBeenNthCalledWith(3, 'reveal_scanned_skill', { snapshotId: 'snapshot-1', skillId: 'skill-a' })
-    expect(invokeMock).toHaveBeenNthCalledWith(4, 'open_scanned_tool_root', { snapshotId: 'snapshot-1', rootId: 'root-a' })
+    expect(invokeMock).toHaveBeenNthCalledWith(3, 'list_scanned_skill_package_files', { snapshotId: 'snapshot-1', skillId: 'skill-a' })
+    expect(invokeMock).toHaveBeenNthCalledWith(4, 'read_scanned_skill_package_file', { snapshotId: 'snapshot-1', skillId: 'skill-a', path: 'references/guide.md' })
+    expect(invokeMock).toHaveBeenNthCalledWith(5, 'reveal_scanned_skill', { snapshotId: 'snapshot-1', skillId: 'skill-a' })
+    expect(invokeMock).toHaveBeenNthCalledWith(6, 'open_scanned_tool_root', { snapshotId: 'snapshot-1', rootId: 'root-a' })
   })
 
   it('collects project and global Skills without using display names as identities', () => {

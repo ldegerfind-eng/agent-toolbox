@@ -88,13 +88,19 @@ fn validate_skill_identity(
         .map(adapter::from_db_value)
         .filter(|existing| Some(existing.id.as_str()) != exclude_id)
     {
-        if candidate_path
+        let same_path = candidate_path
             .as_ref()
-            .is_some_and(|path| skill_directory_key(&existing).as_ref() == Some(path))
-        {
+            .is_some_and(|path| skill_directory_key(&existing).as_ref() == Some(path));
+        if same_path {
             return Err(format!(
                 "Skill path is already managed by {}: {}",
                 existing.name, existing.central_path
+            ));
+        }
+        if existing.name.trim().eq_ignore_ascii_case(skill.name.trim()) && !skill.independent_copy {
+            return Err(format!(
+                "A different Skill named {} is already managed; set independent_copy to create an independent copy",
+                existing.name
             ));
         }
     }
@@ -364,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_paths_are_rejected_but_same_named_skills_are_allowed() {
+    fn duplicate_paths_are_rejected_and_same_named_skills_require_independent_copy() {
         let root = std::env::temp_dir().join(format!(
             "agent-toolbox-skill-identity-{}",
             uuid::Uuid::new_v4()
@@ -385,6 +391,7 @@ mod tests {
             CreateSkillPayload {
                 name: "Review".into(),
                 central_path: Some(root.join("review-two").to_string_lossy().to_string()),
+                independent_copy: Some(true),
                 ..Default::default()
             },
         )
@@ -411,7 +418,7 @@ mod tests {
         )
         .unwrap();
         assert!(copy.independent_copy);
-        let updated = update_skill(
+        assert!(update_skill(
             &state,
             &copy.id,
             UpdateSkillPayload {
@@ -419,8 +426,13 @@ mod tests {
                 ..Default::default()
             },
         )
-        .unwrap();
-        assert!(!updated.independent_copy);
+        .is_err());
+        assert!(
+            load_skill(&state, &copy.id)
+                .unwrap()
+                .unwrap()
+                .independent_copy
+        );
 
         drop(state);
         let _ = std::fs::remove_dir_all(root);

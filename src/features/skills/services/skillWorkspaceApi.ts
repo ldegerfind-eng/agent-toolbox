@@ -5,6 +5,7 @@ import type {
   SkillWorkspacePreferences,
   SkillWorkspaceSnapshot,
   SkillWorkspaceUiState,
+  WorkspaceSkillPackageListing,
   WorkspaceSource,
 } from '../types/workspace'
 
@@ -20,6 +21,10 @@ export function saveSkillWorkspaceAdapters(adapters: AiToolAdapter[]): Promise<S
   return invoke('save_skill_workspace_adapters', { adapters })
 }
 
+export function saveSkillWorkspaceConfiguration(sources: WorkspaceSource[], adapters: AiToolAdapter[]): Promise<SkillWorkspacePreferences> {
+  return invoke('save_skill_workspace_configuration', { sources, adapters })
+}
+
 export function saveSkillWorkspaceUiState(uiState: SkillWorkspaceUiState): Promise<SkillWorkspacePreferences> {
   return invoke('save_skill_workspace_ui_state', { uiState })
 }
@@ -30,6 +35,14 @@ export function scanSkillWorkspaces(scanId: string): Promise<SkillWorkspaceSnaps
 
 export function readScannedSkillContent(snapshotId: string, skillId: string): Promise<string> {
   return invoke('read_scanned_skill_content', { snapshotId, skillId })
+}
+
+export function listScannedSkillPackageFiles(snapshotId: string, skillId: string): Promise<WorkspaceSkillPackageListing> {
+  return invoke('list_scanned_skill_package_files', { snapshotId, skillId })
+}
+
+export function readScannedSkillPackageFile(snapshotId: string, skillId: string, path: string): Promise<string> {
+  return invoke('read_scanned_skill_package_file', { snapshotId, skillId, path })
 }
 
 export function revealScannedSkill(snapshotId: string, skillId: string): Promise<void> {

@@ -139,6 +139,21 @@ pub struct ProjectSkill {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceSkillPackageEntry {
+    pub path: String,
+    pub is_dir: bool,
+    pub previewable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSkillPackageListing {
+    pub entries: Vec<WorkspaceSkillPackageEntry>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProjectToolGroup {
     pub group_id: String,
     pub project_id: String,
