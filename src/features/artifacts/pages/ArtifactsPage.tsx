@@ -68,6 +68,7 @@ export default function ArtifactsPage() {
   const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [editingProject, setEditingProject] = useState<ArtifactProject | null>(null)
   const [deleteProjectTarget, setDeleteProjectTarget] = useState<ArtifactProject | null>(null)
+  const [deleteProjectImpact, setDeleteProjectImpact] = useState<{ rootCount: number; artifactCount: number } | null>(null)
   const [detailArtifact, setDetailArtifact] = useState<Artifact | null>(null)
   const [incrementalResult, setIncrementalResult] = useState<ArtifactIncrementalScanResult | null>(null)
   const [incrementalSelected, setIncrementalSelected] = useState<number[]>([])
@@ -176,13 +177,31 @@ export default function ArtifactsPage() {
     }
   }
 
+  const openDeleteProjectDialog = (project: ArtifactProject) => {
+    setDeleteProjectTarget(project)
+    setDeleteProjectImpact(null)
+    void api.listArtifactProjects()
+      .then((result) => {
+        const latest = result.items.find((item) => item.id === project.id)
+        if (latest) {
+          setDeleteProjectImpact({ rootCount: latest.rootCount, artifactCount: latest.artifactCount })
+        }
+      })
+      .catch(() => undefined)
+  }
+
+  const closeDeleteProjectDialog = () => {
+    setDeleteProjectTarget(null)
+    setDeleteProjectImpact(null)
+  }
+
   const deleteProject = async () => {
     if (!deleteProjectTarget) return
     setBusy(true)
     try {
       await api.deleteArtifactProject(deleteProjectTarget.id)
       if (selectedProject === deleteProjectTarget.id) selectProject('unclassified')
-      setDeleteProjectTarget(null)
+      closeDeleteProjectDialog()
       await Promise.all([loadProjects(), loadArtifacts()])
       const latest = await api.getArtifactPreferences()
       setPreferences(latest)
@@ -377,7 +396,7 @@ export default function ArtifactsPage() {
             onSelect={selectProject}
             onCreate={() => { setEditingProject(null); setProjectDialogOpen(true) }}
             onEdit={(project) => { setEditingProject(project); setProjectDialogOpen(true) }}
-            onDelete={setDeleteProjectTarget}
+            onDelete={openDeleteProjectDialog}
           />
           <div className="min-w-0 space-y-5">
           <section className="grid gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-3" aria-label="Artifact summary">
@@ -537,14 +556,14 @@ export default function ArtifactsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <Dialog open={deleteProjectTarget !== null} onOpenChange={(open) => { if (!open) setDeleteProjectTarget(null) }}>
+      <Dialog open={deleteProjectTarget !== null} onOpenChange={(open) => { if (!open) closeDeleteProjectDialog() }}>
         <DialogContent>
           <DialogHeader><DialogTitle>{copy.deleteProjectTitle}</DialogTitle><DialogDescription>{copy.deleteProjectBody}</DialogDescription></DialogHeader>
           <div className="rounded-md bg-bg-hover px-3 py-2 text-sm text-text-secondary">
             <p className="font-medium text-text-primary">{deleteProjectTarget?.name}</p>
-            <p className="mt-1">{copy.deleteProjectImpact(deleteProjectTarget?.rootCount ?? 0, deleteProjectTarget?.artifactCount ?? 0)}</p>
+            <p className="mt-1">{copy.deleteProjectImpact(deleteProjectImpact?.rootCount ?? deleteProjectTarget?.rootCount ?? 0, deleteProjectImpact?.artifactCount ?? deleteProjectTarget?.artifactCount ?? 0)}</p>
           </div>
-          <DialogFooter><Button variant="outline" onClick={() => setDeleteProjectTarget(null)} disabled={busy}>{copy.cancel}</Button><Button variant="destructive" onClick={() => void deleteProject()} disabled={busy}>{copy.deleteProjectAction}</Button></DialogFooter>
+          <DialogFooter><Button variant="outline" onClick={closeDeleteProjectDialog} disabled={busy}>{copy.cancel}</Button><Button variant="destructive" onClick={() => void deleteProject()} disabled={busy}>{copy.deleteProjectAction}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
     </div>

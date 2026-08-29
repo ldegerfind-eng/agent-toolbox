@@ -490,6 +490,21 @@ describe('ArtifactsPage', () => {
     await waitFor(() => expect(deleteProjectMock).toHaveBeenCalledWith('project-1'))
   })
 
+  it('shows up-to-date counts in the delete project dialog when cached project data is stale', async () => {
+    const user = userEvent.setup()
+    const staleProject = { id: 'project-1', name: 'Website', description: '', color: '#123ABC', rootCount: 1, artifactCount: 0, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }
+    const latestProject = { ...staleProject, artifactCount: 3 }
+    listProjectsMock.mockReset()
+    listProjectsMock.mockResolvedValueOnce({ items: [staleProject], total: 1, page: 1, pageSize: 200 })
+    listProjectsMock.mockResolvedValue({ items: [latestProject], total: 1, page: 1, pageSize: 200 })
+
+    render(<ArtifactsPage />)
+    await screen.findByRole('button', { name: 'Website' })
+
+    await user.click(screen.getByRole('button', { name: '删除 Website' }))
+    expect(await screen.findByText('将解除 1 个扫描目录和 3 条产物记录的项目关联。')).toBeInTheDocument()
+  })
+
   it('combines unclassified, category, source, status, tag, and favorite filters', async () => {
     const user = userEvent.setup()
     render(<ArtifactsPage />)
