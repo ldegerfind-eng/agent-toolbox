@@ -3862,7 +3862,7 @@ mod tests {
         let project_a = collection.join("项目A");
         let project_b = collection.join("项目B");
         let empty_project = collection.join("空项目");
-        let global_project = root.join("Home").join("asus");
+        let global_project = root.join("Home").join("demo");
         let global_skills = global_project.join(".cursor").join("skills");
         let writing = project_a
             .join("superpower-tools")

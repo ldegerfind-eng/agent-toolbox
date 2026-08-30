@@ -43,12 +43,12 @@ describe('getSkillProjectGroup', () => {
   })
 
   it.each([
-    ['Cursor', 'C:\\Users\\asus\\.cursor\\skills'],
-    ['Codex', 'C:\\Users\\asus\\.codex\\skills'],
-    ['Agents', 'C:\\Users\\asus\\.agents\\skills'],
-    ['Claude', 'C:\\Users\\asus\\.claude\\skills'],
-    ['WanlaiCode', 'C:\\Users\\asus\\AppData\\Roaming\\WanlaiCode\\skills'],
-    ['OpenCode', 'C:\\Users\\asus\\.config\\opencode\\skills'],
+    ['Cursor', 'C:\\Users\\demo\\.cursor\\skills'],
+    ['Codex', 'C:\\Users\\demo\\.codex\\skills'],
+    ['Agents', 'C:\\Users\\demo\\.agents\\skills'],
+    ['Claude', 'C:\\Users\\demo\\.claude\\skills'],
+    ['WanlaiCode', 'C:\\Users\\demo\\AppData\\Roaming\\WanlaiCode\\skills'],
+    ['OpenCode', 'C:\\Users\\demo\\.config\\opencode\\skills'],
   ] as const)('keeps the global %s scan root under its client label', (expected, sourceRoot) => {
     expect(getGroup(sourceRoot)).toBe(expected)
   })
