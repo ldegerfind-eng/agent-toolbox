@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
+import i18n from '@/i18n'
 import { SkillWorkspaceSettingsDialog } from './SkillWorkspaceSettingsDialog'
 
 describe('SkillWorkspaceSettingsDialog', () => {
@@ -132,5 +133,39 @@ describe('SkillWorkspaceSettingsDialog', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('key 不能重复')
     expect(onSave).not.toHaveBeenCalled()
+  })
+
+  it('renders English copy after switching language to en-US', async () => {
+    const user = userEvent.setup()
+    await i18n.changeLanguage('en-US')
+    try {
+      render(
+        <SkillWorkspaceSettingsDialog
+          open
+          preferences={{
+            version: 4,
+            sources: [],
+            adapters: [],
+            uiState: { projectOrder: [], expandedProjectIds: [], expandedToolGroupIds: [], expandedRootIds: [], groupSkillsByRoot: false },
+          }}
+          busy={false}
+          onOpenChange={vi.fn()}
+          onBrowseDirectory={vi.fn()}
+          onSave={vi.fn()}
+        />,
+      )
+
+      expect(screen.getByText('Project & AI Tool Settings')).toBeInTheDocument()
+      expect(screen.getByText('Project Sources')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Project collection directory' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Save settings' })).toBeInTheDocument()
+
+      await user.click(screen.getByRole('button', { name: 'Custom tool' }))
+      expect(screen.getByLabelText('Tool key')).toBeInTheDocument()
+      expect(screen.getByText('Scan Skills recursively')).toBeInTheDocument()
+      expect(screen.getByLabelText('Enable tool Custom AI tool')).toBeInTheDocument()
+    } finally {
+      await i18n.changeLanguage('zh-CN')
+    }
   })
 })
